@@ -1,0 +1,700 @@
+/* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 mini-chimera-nrpn-poc contributors
+ *
+ * mini-chimera-nrpn-poc engine: the public API over the imported full-physics CHIMERA
+ * voice (see engine/NOTICE.md for the imported sources and every port modification).
+ *
+ * Wiring (all over the imported MIT files' documented contracts):
+ *   - the airway's physics topology is the generated shared male full-physics one
+ *     (voice_male.h vm_setup, 44100 Hz, 46 nodes / 45 branches) for every body;
+ *     apply_mix reconstructs it on every body/mix change and reset (no state accumulates),
+ *     scaling only the glottis port with the body (port_len = 0.3·k, port_slit = 1.4·k,
+ *     CHIMERA's functional relations; every other constant stays the male one);
+ *   - the anatomy (ch_tract_t) is set up per body or per gender/age mix from
+ *     voice_bodies.h's CH_BODIES (body-scaled geometry, male indices — they describe the
+ *     shared topology), and ch_control_step drives it; ch_tract_targets feeds ch_block;
+ *   - ch_phoneme.c (extracted from ch_speech.c) turns one symbol into a live gestural
+ *     hold on ch_control's score, released by stop;
+ *   - rendering chunks internally so any caller frame_count works (a control step every
+ *     VM_CTRL = 64 samples, as CHIMERA's).
+ *
+ * No IO, no host-clock access, no allocation outside chimera_create/chimera_destroy:
+ * every working buffer (block staging, blend tables, the drawing tract, the head
+ * profile) lives in the instance. All external values are guarded; a non-finite render
+ * zeroes the caller's buffer and returns CHIMERA_ERR_NONFINITE (chimera_reset recovers).
+ */
+#include "chimera.h"
+
+#include "chimera_internal.h"
+
+#include "voice_bodies.h"
+#include "voice_male.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ch_control.c's DEFAULT_SOURCE (VoiceSource order: f0, glide, pressure, breathiness,
+ * tension, fry, roughness, vibrato_depth, vibrato_rate, drift, voiced, brightness) */
+static const ch_source_t CH_SOURCE_DEFAULT = {110.0, 0.06, 8.0, 0.15, 0.5, 0.0, 0.1, 0.0, 6.0, 5.0, 1, 0.25};
+
+/* the pitch guard's ceiling (Hz): f0 > 0 is the contract; absurd values are rejected */
+#define CH_PITCH_MAX 10000.0
+
+/* (struct Chimera lives in chimera_internal.h, shared with the scenario tests) */
+
+/* ------------------------------------------------------------------ the mix --- */
+
+/* the mix's body weights: male, female, child (gender 0 male -> 1 female, age 0 adult -> 1 child) */
+static void mix_weights(const Chimera *c, double w[3])
+{
+    w[0] = (1.0 - c->gender) * (1.0 - c->age);
+    w[1] = c->gender * (1.0 - c->age);
+    w[2] = c->age;
+}
+
+/* the whole body the mix currently is (-1: a real blend) */
+static int whole_body(const Chimera *c)
+{
+    double w[3];
+    int b, nearest = 0;
+    mix_weights(c, w);
+    for (b = 1; b < 3; b++)
+        if (w[b] > w[nearest])
+            nearest = b;
+    return w[nearest] >= 1.0 - 1e-9 ? nearest : -1;
+}
+
+/* (re)build everything the body mix drives: the tract geometry, the control's body scale,
+ * the calibrated tables and the default pitch. The caller's source settings and an
+ * explicit pitch survive; the articulation returns to neutral. */
+static void apply_mix(Chimera *c)
+{
+    const ch_body_t *B = CH_BODIES;
+    double w[3];
+    int whole = whole_body(c);
+    double scale, pharynx, tongue_r, lip_w, f0;
+    ch_source_t src = c->user_source;
+
+    mix_weights(c, w);
+    if (whole >= 0) {
+        scale = B[whole].scale;
+        pharynx = B[whole].pharynx;
+        tongue_r = B[whole].tongue_radius;
+        lip_w = B[whole].lip_width;
+        f0 = B[whole].f0;
+        c->tab = *ch_phoneme_tab(whole);
+    } else {
+        ch_real bw[3];
+        int b;
+        scale = pharynx = tongue_r = lip_w = f0 = 0;
+        for (b = 0; b < 3; b++) {
+            scale += w[b] * B[b].scale;
+            pharynx += w[b] * B[b].pharynx;
+            tongue_r += w[b] * B[b].tongue_radius;
+            lip_w += w[b] * B[b].lip_width;
+            f0 += w[b] * B[b].f0;
+            bw[b] = (ch_real)w[b];
+        }
+        ch_phoneme_blend(bw, c->phon_store, c->vow_store, &c->tab);
+    }
+    if (!c->pitch_explicit)
+        c->pitch = f0;
+
+    /* reconstruct the shared male full-physics topology on every mix change (44100 Hz
+     * nodes, branches, ports, gains and constants, voice_male.h): nothing of a previous
+     * state survives a body change or a reset, so corrupted geometry cannot accumulate */
+    vm_setup(&c->voice, &c->tract);
+    /* the approved body scaling of the glottis port (CHIMERA's functional relations,
+     * port_len = 0.3·k and port_slit = 1.4·k, k the body's scale); every other constant
+     * stays the shared male one */
+    c->voice.port_len[c->voice.glottis_port] = (ch_real)(0.3 * scale);
+    c->voice.port_slit[c->voice.glottis_port] = (ch_real)(1.4 * scale);
+
+    /* the anatomy: vm_setup left the male settings on the audio tract (its indices
+     * describe the shared topology); re-derive its landmarks with the blended geometry.
+     * The drawing tract gets its own full setup. */
+    ch_tract_init(&c->tract, (ch_real)scale, (ch_real)pharynx, (ch_real)tongue_r, (ch_real)lip_w);
+    body_tract_setup(&c->draw_tract, &B[0]);
+    ch_tract_init(&c->draw_tract, (ch_real)scale, (ch_real)pharynx, (ch_real)tongue_r, (ch_real)lip_w);
+    c->draw_tract.draw = 1;   /* only the drawing tract ever runs the draw work */
+
+    ch_control_init(&c->ctrl, CHIMERA_SAMPLE_RATE, VM_CTRL, (ch_real)scale);
+    src.f0 = (ch_real)c->pitch;
+    c->user_source = src;
+    ch_control_set_source(&c->ctrl, &src);
+
+    /* the network starts shaped as the neutral anatomy: the topology's built-in areas are
+     * a held vowel's, and a glide to neutral would inject a shape-change transient at
+     * create/reset (the volume source makes area motion audible). Compute the neutral
+     * areas (apply with dt 0: no slew) and land the network's tract nodes on them, so the
+     * first control block targets exactly the state it starts from. */
+    {
+        uint32_t k;
+        for (k = 0; k < c->voice.n; k++) {
+            c->area_t[k] = c->voice.area[k];
+            c->amin_t[k] = c->voice.amin[k];
+            c->dx_t[k] = c->voice.dx[k];
+        }
+        for (k = 0; k < c->voice.nb; k++)
+            c->port_t[k] = c->voice.port_area[k];
+        ch_tract_apply(&c->tract, c->ctrl.x, 0);
+        ch_tract_targets(&c->tract, c->area_t, c->amin_t, c->dx_t, c->port_t);
+        for (k = 0; k < c->voice.n; k++) {
+            ch_real a = c->area_t[k], d = c->dx_t[k];
+            c->voice.area[k] = a;
+            c->voice.amin[k] = c->amin_t[k];
+            c->voice.dx[k] = d;
+            /* the derived dynamic geometry must match the landed shape exactly, or the
+             * volume source injects a shape-change transient at rest (the same
+             * derivations airway/network.rs step() makes each sample: inv_a over the
+             * 1e-6 floor, vol = max(area, min_node_area)·dx) */
+            c->voice.inv_a[k] = R(1.0) / (a > R(1e-6) ? a : R(1e-6));
+            c->voice.vol[k] = (a > c->voice.min_node_area ? a : c->voice.min_node_area) * d;
+        }
+        /* the current port areas follow the landed state (the velum's port is closed at
+         * the neutral posture); the glottis port is closed at rest — the glottis drives
+         * it from the first rendered sample, but rest must be exact even before that */
+        for (k = 0; k < c->voice.nb; k++)
+            c->voice.port_area[k] = c->port_t[k];
+        c->voice.port_area[c->voice.glottis_port] = 0;
+    }
+
+    ch_phoneme_init(&c->phon);
+    ch_init_state(&c->voice);
+    c->step_left = 0;
+}
+
+/* --------------------------------------------------------------- lifecycle --- */
+
+Chimera *chimera_create(void)
+{
+    Chimera *c = (Chimera *)calloc(1, sizeof *c);
+    if (!c)
+        return NULL;
+    c->user_source = CH_SOURCE_DEFAULT;
+    c->gender = 0.0;
+    c->age = 0.0;
+    c->pitch_explicit = 0;
+    c->pitch = CH_BODIES[0].f0;
+    apply_mix(c);   /* (re)builds the shared male topology and everything the mix drives */
+    return c;
+}
+
+void chimera_destroy(Chimera *c)
+{
+    free(c);
+}
+
+void chimera_reset(Chimera *c)
+{
+    if (!c)
+        return;
+    apply_mix(c);   /* neutral articulation, closed gate, fresh clocks and PRNGs */
+}
+
+/* -------------------------------------------------------------------- body --- */
+
+int chimera_set_body(Chimera *c, ChimeraBody body)
+{
+    if (!c)
+        return CHIMERA_ERR_INVALID;
+    switch (body) {
+    case CHIMERA_BODY_MALE:
+        c->gender = 0.0;
+        c->age = 0.0;
+        break;
+    case CHIMERA_BODY_FEMALE:
+        c->gender = 1.0;
+        c->age = 0.0;
+        break;
+    case CHIMERA_BODY_CHILD:
+        c->gender = 0.0;
+        c->age = 1.0;
+        break;
+    case CHIMERA_BODY_BLENDED:
+        break;   /* keep the current gender/age mix */
+    default:
+        return CHIMERA_ERR_INVALID;
+    }
+    apply_mix(c);
+    return CHIMERA_OK;
+}
+
+ChimeraBody chimera_get_body(const Chimera *c)
+{
+    int whole;
+    if (!c)
+        return CHIMERA_BODY_MALE;
+    whole = whole_body(c);
+    return whole >= 0 ? (ChimeraBody)whole : CHIMERA_BODY_BLENDED;
+}
+
+/* the two mix controls together, one rebuild (chimera_set_parameter(GENDER/AGE) twice
+ * would rebuild twice); NULL/non-finite rejected before anything changes */
+int chimera_set_body_mix(Chimera *c, float gender, float age)
+{
+    if (!c || !isfinite(gender) || !isfinite(age))
+        return CHIMERA_ERR_INVALID;
+    if (gender < 0.0f)
+        gender = 0.0f;
+    else if (gender > 1.0f)
+        gender = 1.0f;
+    if (age < 0.0f)
+        age = 0.0f;
+    else if (age > 1.0f)
+        age = 1.0f;
+    c->gender = (double)gender;
+    c->age = (double)age;
+    apply_mix(c);
+    return CHIMERA_OK;
+}
+
+/* ------------------------------------------------------------------- pitch --- */
+
+int chimera_set_pitch(Chimera *c, float hz)
+{
+    if (!c || !isfinite(hz) || hz <= 0.0f || hz > CH_PITCH_MAX)
+        return CHIMERA_ERR_INVALID;
+    c->pitch = (double)hz;
+    c->pitch_explicit = 1;
+    c->user_source.f0 = (ch_real)hz;
+    c->ctrl.source.f0 = (ch_real)hz;
+    ch_control_set_source(&c->ctrl, &c->ctrl.source);
+    return CHIMERA_OK;
+}
+
+float chimera_get_pitch(const Chimera *c)
+{
+    return c ? (float)c->pitch : 0.0f;
+}
+
+/* ---------------------------------------------------------------- phonemes --- */
+
+int chimera_phoneme_valid(const char *sym)
+{
+    /* a throwaway resolve against a static whole-body table: validity does not depend on
+     * the instance's blend (the same inventory in each body) */
+    ch_phoneme_ref_t ref;
+    return ch_phoneme_resolve(ch_phoneme_tab(0), sym, &ref) ? 1 : 0;
+}
+
+int chimera_start(Chimera *c, const char *sym)
+{
+    if (!c)
+        return CHIMERA_ERR_INVALID;
+    return ch_phoneme_start(&c->phon, &c->ctrl, &c->tab, sym, c->ctrl.clock) == 0 ? CHIMERA_OK : CHIMERA_ERR_INVALID;
+}
+
+void chimera_stop(Chimera *c)
+{
+    if (c)
+        ch_phoneme_stop(&c->phon, &c->ctrl, c->ctrl.clock);
+}
+
+int chimera_is_started(const Chimera *c)
+{
+    return c ? ch_phoneme_started(&c->phon, c->ctrl.clock) : 0;
+}
+
+/* -------------------------------------------------------------------- catalog --- */
+
+/* the resolver's own ARPAbet table (ch_phoneme.c), read-only: no allocation, no IO,
+ * no instance; stable order; NULL out of range */
+uint32_t chimera_arpabet_count(void)
+{
+    return ch_phoneme_arpa_count();
+}
+
+const char *chimera_arpabet_symbol(uint32_t index)
+{
+    return ch_phoneme_arpa_symbol(index);
+}
+
+/* -------------------------------------------------------- phoneme metadata --- */
+
+/* One resolved symbol's metadata, read straight off the tables' manner/glottal
+ * fields — the same rows the gestures are built from, so the metadata can never
+ * drift from what chimera_start actually plays (no second inventory). */
+static int phoneme_info_of(const ch_phoneme_ref_t *ref, ChimeraPhonemeInfo *out)
+{
+    if (ref->is_vowel) {
+        out->category = CHIMERA_PHONEME_VOWEL;   /* monophthong, diphthong or r-coloured: holds */
+        out->sustained = 1;
+        return 0;
+    }
+    switch (ref->def->manner) {
+    case CH_M_STOP:
+        out->category = CHIMERA_PHONEME_STOP;
+        out->sustained = 0;   /* the closure holds; the release articulates */
+        return 0;
+    case CH_M_NASAL:
+        out->category = CHIMERA_PHONEME_NASAL;
+        out->sustained = 1;
+        return 0;
+    case CH_M_FRICATIVE:
+        out->category = CHIMERA_PHONEME_FRICATIVE;
+        out->sustained = 1;
+        return 0;
+    case CH_M_AFFRICATE:
+        out->category = CHIMERA_PHONEME_AFFRICATE;
+        out->sustained = 0;   /* closure, then the fricative release — never scaled by a hold */
+        return 0;
+    case CH_M_APPROXIMANT:
+        out->category = CHIMERA_PHONEME_APPROXIMANT;
+        out->sustained = 1;
+        return 0;
+    case CH_M_LATERAL:
+        out->category = CHIMERA_PHONEME_LATERAL;
+        out->sustained = 1;
+        return 0;
+    case CH_M_TAP:
+        out->category = CHIMERA_PHONEME_TAP;
+        out->sustained = 0;   /* momentary: ends at its intrinsic span */
+        return 0;
+    case CH_M_TRILL:
+        out->category = CHIMERA_PHONEME_TRILL;
+        out->sustained = 1;   /* held: the bursts are scheduled incrementally */
+        return 0;
+    case CH_M_GLOTTAL:
+        out->category = CHIMERA_PHONEME_GLOTTAL;
+        out->sustained = ref->def->glottal != CH_G_STOP;   /* h/ɦ hold; the glottal stop does not */
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+int chimera_phoneme_info(const char *symbol, ChimeraPhonemeInfo *out)
+{
+    /* a throwaway resolve against a static whole-body table, as chimera_phoneme_valid:
+     * the metadata does not depend on the instance's blend (the same inventory in each) */
+    ch_phoneme_ref_t ref;
+    if (!symbol || !out)
+        return CHIMERA_ERR_INVALID;
+    if (!ch_phoneme_resolve(ch_phoneme_tab(0), symbol, &ref) || !ref.valid)
+        return CHIMERA_ERR_INVALID;
+    return phoneme_info_of(&ref, out) == 0 ? CHIMERA_OK : CHIMERA_ERR_INVALID;
+}
+
+const char *chimera_phoneme_category_name(ChimeraPhonemeCategory category)
+{
+    switch (category) {
+    case CHIMERA_PHONEME_VOWEL: return "vowel";
+    case CHIMERA_PHONEME_NASAL: return "nasal";
+    case CHIMERA_PHONEME_FRICATIVE: return "fricative";
+    case CHIMERA_PHONEME_APPROXIMANT: return "approximant";
+    case CHIMERA_PHONEME_LATERAL: return "lateral";
+    case CHIMERA_PHONEME_STOP: return "stop";
+    case CHIMERA_PHONEME_AFFRICATE: return "affricate";
+    case CHIMERA_PHONEME_TAP: return "tap";
+    case CHIMERA_PHONEME_TRILL: return "trill";
+    case CHIMERA_PHONEME_GLOTTAL: return "glottal";
+    default: return NULL;
+    }
+}
+
+/* ---------------------------------------------------------------- rendering --- */
+
+int chimera_render(Chimera *c, float *out_frames, uint32_t frame_count)
+{
+    uint32_t done = 0;
+    if (!c)
+        return CHIMERA_ERR_INVALID;
+    if (!out_frames)
+        return frame_count ? CHIMERA_ERR_INVALID : CHIMERA_OK;
+    while (done < frame_count) {
+        uint32_t take;
+        if (c->step_left == 0) {
+            uint32_t k;
+            /* one control step: the phoneme's housekeeping, the articulators and the
+             * anatomy (ch_control_step), then the network's targets for the block.
+             * The staging arrays are seeded with the network's current geometry first:
+             * ch_tract_targets writes only the tract's nodes and the velum port, and
+             * ch_block glides every node — the trachea's and lungs' fixed areas must
+             * target themselves (no step), never a stale value. */
+            for (k = 0; k < c->voice.n; k++) {
+                c->area_t[k] = c->voice.area[k];
+                c->amin_t[k] = c->voice.amin[k];
+                c->dx_t[k] = c->voice.dx[k];
+            }
+            for (k = 0; k < c->voice.nb; k++)
+                c->port_t[k] = c->voice.port_area[k];
+            ch_phoneme_tick(&c->phon, &c->ctrl, c->ctrl.clock);
+            if (ch_control_step(&c->ctrl, &c->tract)) {
+                ch_tract_targets(&c->tract, c->area_t, c->amin_t, c->dx_t, c->port_t);
+                c->blk.area_target = c->area_t;
+                c->blk.amin_target = c->amin_t;
+                c->blk.dx_target = c->dx_t;
+                c->blk.port_area_target = c->port_t;
+                c->blk.noise = c->tract.noise;
+                c->blk.n_noise = c->tract.n_noise;
+                c->blk.glottis = c->ctrl.glottis;
+                c->blk.p_lung = c->ctrl.p_lung;
+                ch_block(&c->voice, &c->blk);
+            }
+            c->step_left = c->voice.ctrl_every;
+        }
+        take = frame_count - done;
+        if (take > c->step_left)
+            take = c->step_left;   /* a control block is never straddled */
+        ch_render(&c->voice, out_frames + done, take);
+        {
+            /* the non-finite watchdog: zero the caller's whole buffer and report */
+            uint32_t k, z;
+            for (k = 0; k < take; k++)
+                if (!isfinite(out_frames[done + k])) {
+                    for (z = 0; z < frame_count; z++)
+                        out_frames[z] = 0.0f;
+                    return CHIMERA_ERR_NONFINITE;
+                }
+        }
+        c->step_left -= take;
+        done += take;
+    }
+    return CHIMERA_OK;
+}
+
+/* --------------------------------------------------------------- parameters --- */
+
+typedef struct {
+    const char *name, *unit;
+    float mn, mx, dflt;
+} param_meta_t;
+
+/* Ranges and defaults: the sources from ch_control.c's DEFAULT_SOURCE (glide's floor is
+ * the control's own mx(R(0.002), glide)); the articulators from ch_control.c's
+ * SPEC_MIN/SPEC_MAX and CH_NEUTRAL, the tip's from its rest formula (rest_tip_default
+ * below). Gender/age are this engine's blend controls. */
+static const param_meta_t PARAM_META[CHIMERA_PARAM_COUNT] = {
+    {"gender", "", 0.0f, 1.0f, 0.0f},
+    {"age", "", 0.0f, 1.0f, 0.0f},
+    {"glide", "s", 0.002f, 1.0f, 0.06f},
+    {"pressure", "cmH2O", 0.0f, 20.0f, 8.0f},
+    {"breathiness", "", 0.0f, 1.0f, 0.15f},
+    {"tension", "", 0.0f, 1.0f, 0.5f},
+    {"fry", "", 0.0f, 1.0f, 0.0f},
+    {"roughness", "", 0.0f, 1.0f, 0.1f},
+    {"vibrato_depth", "cents", 0.0f, 300.0f, 0.0f},
+    {"vibrato_rate", "Hz", 0.1f, 14.0f, 6.0f},
+    {"drift", "cents", 0.0f, 100.0f, 5.0f},
+    {"brightness", "", 0.0f, 1.0f, 0.25f},
+    /* articulators, ch_tract.h ArticKey order */
+    {"jaw", "cm", -0.1f, 2.6f, 0.6f},
+    {"tongue_body_x", "cm", 1.0f, 4.8f, 2.9f},
+    {"tongue_body_y", "cm", 4.8f, 9.2f, 6.85f},
+    {"tongue_tip_x", "cm", 3.5f, 8.0f, 0.0f},       /* default computed (rest) */
+    {"tongue_tip_y", "cm", 5.0f, 10.8f, 0.0f},      /* default computed (rest) */
+    {"tongue_tip_curl", "", 0.0f, 1.0f, 0.0f},
+    {"tongue_root", "", -1.0f, 1.0f, 0.0f},
+    {"lip_aperture", "cm", -0.4f, 2.4f, 0.7f},
+    {"lip_protrusion", "cm", -0.2f, 1.5f, 0.2f},
+    {"lip_width", "", 0.0f, 1.0f, 0.5f},
+    {"labiodental", "", 0.0f, 1.0f, 0.0f},
+    {"velum", "cm", -0.25f, 1.4f, -0.15f},
+    {"larynx", "cm", -1.6f, 1.6f, 0.0f},
+    {"epilarynx", "", 0.0f, 1.0f, 0.0f},
+    {"ventricular", "", 0.0f, 1.0f, 0.0f},
+    {"lateral", "", 0.0f, 1.0f, 0.0f},
+    {"dorsum", "", 0.0f, 1.0f, 0.0f},
+};
+
+/* ch_control.c rest_tip() at the neutral posture: the tongue tip's rest behind the
+ * lower incisors, carried by the jaw (its drags from the tongue body are zero at rest) */
+static void rest_tip_default(ch_real *x, ch_real *y)
+{
+    const ch_real cx = R(-2.5), cy = R(10.5), px = R(6.45), py = R(7.35);
+    ch_real ang = -CH_NEUTRAL[CH_JAW] / R(9.84), dx = px - cx, dy = py - cy;
+    *x = cx + dx * COS(ang) - dy * SIN(ang) + R(0.3) * (CH_NEUTRAL[CH_TB_X] - CH_NEUTRAL[CH_TB_X]);
+    *y = cy + dx * SIN(ang) + dy * COS(ang) + R(0.35) * (CH_NEUTRAL[CH_TB_Y] - CH_NEUTRAL[CH_TB_Y]);
+}
+
+static int param_ok(int p)
+{
+    return p >= 0 && p < CHIMERA_PARAM_COUNT;
+}
+
+const char *chimera_parameter_name(ChimeraParameter p)
+{
+    return param_ok((int)p) ? PARAM_META[p].name : NULL;
+}
+
+const char *chimera_parameter_unit(ChimeraParameter p)
+{
+    return param_ok((int)p) ? PARAM_META[p].unit : NULL;
+}
+
+void chimera_parameter_range(ChimeraParameter p, float *min_out, float *max_out)
+{
+    float mn = 0.0f, mx = 0.0f;
+    if (param_ok((int)p)) {
+        mn = PARAM_META[p].mn;
+        mx = PARAM_META[p].mx;
+    }
+    if (min_out)
+        *min_out = mn;
+    if (max_out)
+        *max_out = mx;
+}
+
+float chimera_parameter_default(ChimeraParameter p)
+{
+    if (!param_ok((int)p))
+        return 0.0f;
+    if (p == CHIMERA_PARAM_TONGUE_TIP_X || p == CHIMERA_PARAM_TONGUE_TIP_Y) {
+        ch_real x, y;
+        rest_tip_default(&x, &y);
+        return (float)(p == CHIMERA_PARAM_TONGUE_TIP_X ? x : y);
+    }
+    return PARAM_META[p].dflt;
+}
+
+float chimera_get_parameter(const Chimera *c, ChimeraParameter p)
+{
+    if (!c || !param_ok((int)p))
+        return 0.0f;
+    if (p == CHIMERA_PARAM_GENDER)
+        return (float)c->gender;
+    if (p == CHIMERA_PARAM_AGE)
+        return (float)c->age;
+    if (p < CHIMERA_PARAM_JAW) {
+        /* the sources, in DEFAULT_SOURCE order after the two mix controls */
+        const ch_real *const F[] = {
+            &c->user_source.glide, &c->user_source.pressure, &c->user_source.breathiness, &c->user_source.tension,
+            &c->user_source.fry, &c->user_source.roughness, &c->user_source.vibrato_depth, &c->user_source.vibrato_rate,
+            &c->user_source.drift, &c->user_source.brightness};
+        return (float)*F[p - CHIMERA_PARAM_GLIDE];
+    }
+    return (float)c->ctrl.target[p - CHIMERA_PARAM_JAW];
+}
+
+int chimera_set_parameter(Chimera *c, ChimeraParameter p, float value)
+{
+    float mn, mx;
+    if (!c || !param_ok((int)p) || !isfinite(value))
+        return CHIMERA_ERR_INVALID;
+    chimera_parameter_range(p, &mn, &mx);
+    if (value < mn)
+        value = mn;
+    else if (value > mx)
+        value = mx;
+    if (p == CHIMERA_PARAM_GENDER) {
+        c->gender = (double)value;
+        apply_mix(c);
+        return CHIMERA_OK;
+    }
+    if (p == CHIMERA_PARAM_AGE) {
+        c->age = (double)value;
+        apply_mix(c);
+        return CHIMERA_OK;
+    }
+    if (p < CHIMERA_PARAM_JAW) {
+        switch (p) {
+        case CHIMERA_PARAM_GLIDE: c->user_source.glide = (ch_real)value; break;
+        case CHIMERA_PARAM_PRESSURE: c->user_source.pressure = (ch_real)value; break;
+        case CHIMERA_PARAM_BREATHINESS: c->user_source.breathiness = (ch_real)value; break;
+        case CHIMERA_PARAM_TENSION: c->user_source.tension = (ch_real)value; break;
+        case CHIMERA_PARAM_FRY: c->user_source.fry = (ch_real)value; break;
+        case CHIMERA_PARAM_ROUGHNESS: c->user_source.roughness = (ch_real)value; break;
+        case CHIMERA_PARAM_VIBRATO_DEPTH: c->user_source.vibrato_depth = (ch_real)value; break;
+        case CHIMERA_PARAM_VIBRATO_RATE: c->user_source.vibrato_rate = (ch_real)value; break;
+        case CHIMERA_PARAM_DRIFT: c->user_source.drift = (ch_real)value; break;
+        case CHIMERA_PARAM_BRIGHTNESS: c->user_source.brightness = (ch_real)value; break;
+        default: return CHIMERA_ERR_INVALID;
+        }
+        c->ctrl.source = c->user_source;
+        c->ctrl.source.f0 = (ch_real)c->pitch;
+        ch_control_set_source(&c->ctrl, &c->ctrl.source);
+        return CHIMERA_OK;
+    }
+    c->ctrl.target[p - CHIMERA_PARAM_JAW] = (ch_real)value;
+    return CHIMERA_OK;
+}
+
+/* -------------------------------------------------------------------- head --- */
+
+/* every copied point and scalar finite (chimera_build_head's contract) */
+static int head_points_finite(const ChimeraHead *h)
+{
+    const ChimeraPath *paths[] = {&h->skin, &h->airway, &h->tongue, &h->nasal, &h->skull, &h->brain, &h->sulcus,
+                                  &h->upper_lip, &h->lower_lip, &h->velum, &h->palate, &h->jaw, &h->upper_teeth,
+                                  &h->lower_teeth, &h->trachea[0], &h->trachea[1]};
+    unsigned i;
+    int q;
+    for (i = 0; i < sizeof paths / sizeof paths[0]; i++)
+        for (q = 0; q < paths[i]->count && q < CHIMERA_HEAD_POINTS; q++)
+            if (!isfinite((double)paths[i]->points[q].x) || !isfinite((double)paths[i]->points[q].y))
+                return 0;
+    for (i = 0; i < (unsigned)h->vertebrae_count && i < 9; i++)
+        if (!isfinite((double)h->vertebrae[i][0].x) || !isfinite((double)h->vertebrae[i][0].y)
+            || !isfinite((double)h->vertebrae[i][1].x) || !isfinite((double)h->vertebrae[i][1].y))
+            return 0;
+    if (!isfinite((double)h->eye_center.x) || !isfinite((double)h->eye_center.y)
+        || !isfinite((double)h->eye_rx) || !isfinite((double)h->eye_ry))
+        return 0;
+    return 1;
+}
+
+int chimera_build_head(Chimera *c, ChimeraHead *out)
+{
+    ch_real x[CH_NARTIC];
+    const ch_profile_t *p;
+    int i, k;
+    if (!c || !out)
+        return CHIMERA_ERR_INVALID;
+    for (i = 0; i < CH_NARTIC; i++)
+        x[i] = c->ctrl.x[i];
+    /* the drawing tract, at the current articulation, with no slew (dt 0) */
+    ch_tract_apply(&c->draw_tract, x, 0);
+    ch_profile_build(&c->draw_tract, &c->profile);
+    p = &c->profile;
+    memset(out, 0, sizeof *out);
+#define COPY_PATH(field, src_arr, n_src)                                        \
+    do {                                                                        \
+        int q, n = (n_src) < CHIMERA_HEAD_POINTS ? (n_src) : CHIMERA_HEAD_POINTS; \
+        for (q = 0; q < n; q++) {                                               \
+            out->field.points[q].x = (float)p->src_arr[q].x;                    \
+            out->field.points[q].y = (float)p->src_arr[q].y;                    \
+        }                                                                       \
+        out->field.count = n;                                                   \
+    } while (0)
+    COPY_PATH(skin, skin, p->n_skin);
+    COPY_PATH(airway, airway, p->n_airway);
+    COPY_PATH(tongue, tongue, p->n_tongue);
+    COPY_PATH(nasal, nasal, p->n_nasal);
+    COPY_PATH(skull, skull, p->n_skull);
+    COPY_PATH(brain, brain, p->n_brain);
+    COPY_PATH(sulcus, sulcus, p->n_sulcus);
+    COPY_PATH(upper_lip, upper_lip, 12);
+    COPY_PATH(lower_lip, lower_lip, 12);
+    COPY_PATH(velum, velum, 11);
+    COPY_PATH(palate, palate, 10);
+    COPY_PATH(jaw, jaw, p->n_jaw);
+    COPY_PATH(upper_teeth, upper_teeth, 5);
+    COPY_PATH(lower_teeth, lower_teeth, 7);
+#undef COPY_PATH
+    for (k = 0; k < 2; k++) {
+        for (i = 0; i < 2; i++) {
+            out->trachea[k].points[i].x = (float)p->trachea[k][i].x;
+            out->trachea[k].points[i].y = (float)p->trachea[k][i].y;
+        }
+        out->trachea[k].count = 2;
+    }
+    out->vertebrae_count = p->n_vertebrae;
+    for (i = 0; i < p->n_vertebrae && i < 9; i++) {
+        out->vertebrae[i][0].x = (float)p->vertebrae[i][0].x;
+        out->vertebrae[i][0].y = (float)p->vertebrae[i][0].y;
+        out->vertebrae[i][1].x = (float)p->vertebrae[i][1].x;
+        out->vertebrae[i][1].y = (float)p->vertebrae[i][1].y;
+    }
+    out->eye_center.x = (float)p->eye_c.x;
+    out->eye_center.y = (float)p->eye_c.y;
+    out->eye_rx = (float)p->eye_rx;
+    out->eye_ry = (float)p->eye_ry;
+    /* the contract: every returned point is finite; otherwise zero the output */
+    if (!head_points_finite(out)) {
+        memset(out, 0, sizeof *out);
+        return CHIMERA_ERR_NONFINITE;
+    }
+    return CHIMERA_OK;
+}
