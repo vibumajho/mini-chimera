@@ -1,0 +1,3 @@
+[submodule "vendor/fm-1-chimera-vocal"]
+	path = vendor/fm-1-chimera-vocal
+	url = https://github.com/shan-sherif/fm-1-chimera-vocal
