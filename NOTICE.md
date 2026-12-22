@@ -35,3 +35,13 @@
   `020a61bebcbe288b4414de3416e219ef40af847a`
 - Location: `vendor/raygui`
 - Licence: zlib; see `vendor/raygui/LICENSE`.
+
+## Reference projects
+
+### Apple AudioUnitSDK
+
+- Source: <https://github.com/apple/AudioUnitSDK>
+- Licence: Apache-2.0.
+- Use: reviewed as a reference for Audio Unit v2 component lifecycle and
+  dispatch behavior. No AudioUnitSDK source is copied, vendored, or linked;
+  the component shim is implemented against the macOS SDK headers.

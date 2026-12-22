@@ -1,4 +1,6 @@
-# Zig build outputs and caches
+# Native build outputs and caches
+.build/
+SwiftPackages/MiniChimera/.build/
 .zig-cache/
 zig-out/
 zig-pkg/

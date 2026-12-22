@@ -8,8 +8,14 @@
   clocks, access files, or perform network IO. Allocation is confined to
   `chimera_create` and `chimera_destroy`.
 - `engine/tests/test_engine.c` provides independent test scenarios.
-- `gui/src/main.zig` owns the raylib window, input, and queued audio stream.
-  `gui/src/raygui_impl.c` is the sole raygui implementation translation unit.
+- `gui/src/ui.zig` contains the host-independent controls and renderer.
+  `gui/src/main.zig` is the standalone shell and owns the raylib window,
+  input, queued audio stream, and direct engine host callbacks.
+- `gui/src/api.zig` exports the shared UI through
+  `SwiftPackages/MiniChimera/Sources/ChimeraUI/include/ChimeraUI.h`. The `plugin-ui` build step creates
+  `zig-out/lib/libChimeraUI.a` for the Audio Unit component; its custom
+  backend is `plugin/raylib/rcore_auhost.c`.
+- `gui/src/raygui_impl.c` is the sole raygui implementation translation unit.
 - `Scripts/run_tests.py` runs the already-built scenarios in parallel with
   bounded timeouts. It does not compile anything.
 - `build.zig` builds the engine, the vendored C raylib/raygui sources, the Zig
@@ -18,7 +24,8 @@
 
 The imported engine's provenance and licence are in
 [`engine/NOTICE.md`](../engine/NOTICE.md). Tool admission is recorded in
-[`tool-ledger.md`](tool-ledger.md).
+[`tool-ledger.md`](tool-ledger.md). The Audio Unit component architecture and
+its build/verification commands are in [`audio-unit.md`](audio-unit.md).
 
 ## Commands
 
@@ -46,9 +53,10 @@ Choose a musical note directly from the pitch popup, or double-click the Hz
 value to enter an exact frequency. Off-note frequencies show the nearest note
 and a cent offset, for example `D3+36¢`. Drag the **Body** XY pad to blend gender
 (male to female, horizontally) and age (adult to child, vertically); dragging
-remains captured and clamped when the pointer leaves the pad. Changing the body
-mix stops the active phoneme. If no audio device is available, the head and
-controls remain usable and the GUI reports silent operation.
+remains captured and clamped when the pointer leaves the pad. Body-mix changes
+preserve the sounding phoneme and morph its articulation to the new body rather
+than stopping it. If no audio device is available, the head and controls remain
+usable and the GUI reports silent operation.
 
 Parameters are organized into **Voice**, **Tongue**, and **Mouth** tabs, with a
 two-column grid for the active category. Vertical-drag a numeric value to adjust

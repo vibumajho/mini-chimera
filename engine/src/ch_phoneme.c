@@ -467,32 +467,29 @@ static void release_behaviour(ch_phoneme_state_t *st, ch_control_t *c, ch_real n
     }
 }
 
-int ch_phoneme_start(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab, const char *sym, ch_real now)
+/* install a resolved symbol as the live phoneme under a fresh tag (the layout
+ * ch_phoneme_start and ch_phoneme_transition share): rows into st, the gestures over
+ * the hold from `now`, the breath with them. The caller resolved `ref` already. */
+static int phoneme_install(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab,
+                           const ch_phoneme_ref_t *ref, ch_real now)
 {
-    ch_phoneme_ref_t ref;
-    if (!st || !c || !tab || !sym)
-        return -1;
-    if (!ch_phoneme_resolve(tab, sym, &ref) || !ref.valid)
-        return -1;
-    if (st->active)
-        ch_phoneme_stop(st, c, now);   /* the previous phoneme closes with its release */
     st->next_tag++;
     st->tag = st->next_tag;
     st->tab = tab;
-    st->def = ref.def;
-    st->vow = ref.vow;
-    st->vow2 = ref.vow2;
-    st->is_vowel = ref.is_vowel;
-    st->dip = ref.vow2 != 0;
+    st->def = ref->def;
+    st->vow = ref->vow;
+    st->vow2 = ref->vow2;
+    st->is_vowel = ref->is_vowel;
+    st->dip = ref->vow2 != 0;
     st->sustainable = 1;
     st->trill = 0;
     st->hold_end = now + CH_PHON_HOLD;
     st->active = 1;
-    if (ref.is_vowel) {
+    if (ref->is_vowel) {
         st->manner = CH_M_VOWEL;
         vowel_gestures(c, st, now, st->hold_end, st->tag);
     } else {
-        const ch_phon_t *d = ref.def;
+        const ch_phon_t *d = ref->def;
         st->manner = d->manner;
         st->voiced = d->voiced;
         st->nasal = d->nasal;
@@ -512,6 +509,37 @@ int ch_phoneme_start(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_
     }
     breath_gesture(c, now + CH_LIVE_T0, st->hold_end, st->tag);
     return 0;
+}
+
+int ch_phoneme_start(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab, const char *sym, ch_real now)
+{
+    ch_phoneme_ref_t ref;
+    if (!st || !c || !tab || !sym)
+        return -1;
+    if (!ch_phoneme_resolve(tab, sym, &ref) || !ref.valid)
+        return -1;
+    if (st->active)
+        ch_phoneme_stop(st, c, now);   /* the previous phoneme closes with its release */
+    return phoneme_install(st, c, tab, &ref, now);
+}
+
+int ch_phoneme_transition(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab,
+                          const char *sym, ch_real now)
+{
+    ch_phoneme_ref_t ref;
+    if (!st || !c || !tab || !sym)
+        return -1;
+    if (!ch_phoneme_resolve(tab, sym, &ref) || !ref.valid)
+        return -1;
+    if (!st->active)
+        return phoneme_install(st, c, tab, &ref, now);   /* nothing open: exactly a start */
+    /* the co-articulated handover: the open tag's gestures ramp out at `now`
+     * (ch_score_release), but no release behaviour plays (a held stop does not
+     * aspirate, an affricate does not release) and the voice gate is not touched —
+     * the new phoneme's gestures, its breath included, take over under a fresh tag
+     * while the audio state (pressures, glottis, gate, pitch, articulators) continues */
+    ch_score_release(&c->score, (ch_real)st->tag, now);
+    return phoneme_install(st, c, tab, &ref, now);
 }
 
 void ch_phoneme_stop(ch_phoneme_state_t *st, ch_control_t *c, ch_real now)
@@ -565,4 +593,97 @@ void ch_phoneme_tick(ch_phoneme_state_t *st, ch_control_t *c, ch_real now)
                         open_t, st->tag);
             st->trill_next += cycle;
         }
+}
+
+/* ------------------------------------------------------------- body morph --- */
+
+/* ch_phoneme_retarget's score half (an open phoneme only): the same-tag gestures'
+ * articulator targets become the new rows' values; everything else about each gesture
+ * (t0/t1, ramps, strength, speed, tag) is untouched */
+static void retarget_score(const ch_phoneme_state_t *st, ch_control_t *c)
+{
+    ch_score_t *s = &c->score;
+    int i, k;
+    for (i = 0; i < s->n; i++) {
+        ch_gesture_t *g = &s->g[i];
+        int n_keys = 0, src_key = 0;
+        if ((uint32_t)g->tag != st->tag)
+            continue;
+        for (k = 0; k < CH_NCONTROL; k++)
+            if (!is_nan(g->targets[k])) {
+                n_keys++;
+                if (k >= CH_NARTIC)
+                    src_key = 1;
+            }
+        /* the breath and every other source control (abduction, closure, f0, vibrato)
+         * keep their meaning */
+        if (n_keys == 0 || src_key)
+            continue;
+        if (st->is_vowel) {
+            /* the vowel rows: a diphthong's finite first part vs the sustaining one */
+            const ch_vowel_t *v = st->dip && g->t1 < st->hold_end - CH_EXTEND_EPS ? st->vow
+                                  : st->vow2 ? st->vow2 : st->vow;
+            if (v)
+                for (k = 0; k < CH_NARTIC; k++)
+                    g->targets[k] = v->t[k];
+            continue;
+        }
+        if (!st->def)
+            continue;
+        /* the alveolars' fronted tongue-body pair (oral_gestures' place constant, laid
+         * where the row has no TB target) is a place, not the row's values: keep */
+        if (!is_nan(g->targets[CH_TB_X]) && !is_nan(g->targets[CH_TB_Y])
+            && g->targets[CH_TB_X] == R(3.2) && g->targets[CH_TB_Y] == R(7.4)
+            && is_nan(st->def->t[CH_TB_X]))
+            continue;
+        /* the trill's open half drives the closure articulators to the neutral posture
+         * (template coordinates, the same in every body): keep */
+        {
+            int dom_match = 1, neutral = 1;
+            for (k = 0; k < CH_NARTIC; k++) {
+                if (is_nan(g->targets[k])) {
+                    if (st->def->dominant & BIT(k))
+                        dom_match = 0;
+                } else {
+                    if (!(st->def->dominant & BIT(k)))
+                        dom_match = 0;
+                    if (g->targets[k] != CH_NEUTRAL[k])
+                        neutral = 0;
+                }
+            }
+            if (dom_match && neutral)
+                continue;
+        }
+        /* the nasal's velum lowering is a posture (template coordinates), not the
+         * row's: keep */
+        if (n_keys == 1 && !is_nan(g->targets[CH_VELUM]) && g->targets[CH_VELUM] == R(0.45))
+            continue;
+        /* the row's values at the keys the gesture carries (a new NaN removes the
+         * stale target; the layout-time dominant/secondary split is preserved) */
+        for (k = 0; k < CH_NARTIC; k++)
+            if (!is_nan(g->targets[k]))
+                g->targets[k] = st->def->t[k];
+    }
+}
+
+int ch_phoneme_retarget(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab)
+{
+    const ch_phon_t *def = 0;
+    const ch_vowel_t *vow = 0, *vow2 = 0;
+    if (!st || !c || !tab)
+        return -1;
+    /* resolve every new row first: all-or-nothing */
+    if (st->def && !(def = phoneme_of(tab, st->def->ipa)))
+        return -1;
+    if (st->vow && !(vow = vowel_of(tab, st->vow->ipa)))
+        return -1;
+    if (st->vow2 && !(vow2 = vowel_of(tab, st->vow2->ipa)))
+        return -1;
+    st->tab = tab;
+    st->def = def;
+    st->vow = vow;
+    st->vow2 = vow2;
+    if (st->active)
+        retarget_score(st, c);   /* a release tail keeps its in-flight gestures */
+    return 0;
 }

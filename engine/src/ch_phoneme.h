@@ -116,6 +116,16 @@ void ch_phoneme_init(ch_phoneme_state_t *st);
  * releases exactly them. 0, or -1 unknown symbol (state untouched). */
 int ch_phoneme_start(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab,
                      const char *sym, ch_real now);
+/* Hand the sounding phoneme over to `sym` at score clock `now` (chimera_transition):
+ * the open tag's gestures release at `now` — ch_score_release, as ch_phoneme_stop
+ * does, but WITHOUT the release behaviour (no stop aspiration, no affricate release)
+ * and without touching the voice gate — then a fresh tag installs `sym`'s rows,
+ * gestures and hold_end exactly as ch_phoneme_start would, so the new phoneme's own
+ * stop/release and hold behaviour follow. The audio state (pressures, glottis phase,
+ * gate, pitch glide, articulator x/v) is not touched. With nothing open it is
+ * exactly ch_phoneme_start. 0, or -1 unknown symbol (state untouched). */
+int ch_phoneme_transition(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab,
+                          const char *sym, ch_real now);
 /* Close it: release the tag's gestures at `now` and add the release behaviour. */
 void ch_phoneme_stop(ch_phoneme_state_t *st, ch_control_t *c, ch_real now);
 /* 1 while it sounds (held, or within a tap's span). */
@@ -125,5 +135,19 @@ int ch_phoneme_started(const ch_phoneme_state_t *st, ch_real now);
  * diphthong's short first component and the trill's finite bursts are left alone — and
  * keep the trill's bursts scheduled a little ahead of the clock. */
 void ch_phoneme_tick(ch_phoneme_state_t *st, ch_control_t *c, ch_real now);
+/* A body/mix change: re-point the live phoneme's table rows at the same IPA rows of
+ * `tab` — def, a diphthong's both vowel parts, consonants — without touching
+ * tag/hold_end/trill_next/active/sustainable or any gesture timing. A stopped
+ * phoneme's release-tail state re-points too (this does not require active==1). An
+ * open phoneme's same-tag gestures take the new rows' articulator targets (vowels
+ * their whole row — a diphthong's finite first part vs the sustaining part; consonants
+ * the new def row's values at the keys each gesture carries, a new NaN removing a
+ * stale one), keeping every t0/t1/ramp/strength/tag; the source-control targets
+ * (breath/abduction/closure/f0/vibrato), the alveolars' fronted tongue-body constants,
+ * the nasal's velum posture and the trill's neutral open halves keep their meaning,
+ * and the score is neither cleared nor rebuilt — future ticks/extensions read the new
+ * rows. 0, or -1 with the state untouched when a row is missing from `tab` (the bodies
+ * share one inventory, so this cannot happen in practice). */
+int ch_phoneme_retarget(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab);
 
 #endif /* CH_PHONEME_H */

@@ -87,9 +87,26 @@ Everything else in `src/` (`chimera.c`, `ch_phoneme.h/.c`, `chimera_internal.h`)
 `include/chimera.h` is this repository's own code, MIT licensed, and is a new
 wrapper/adaptation over the imported files; `src/ch_phoneme.c` additionally carries
 extracted, cited portions of the upstream `engine/ch_speech.c` (same MIT license and
-authors as above). On top of the imported files, this port's `apply_mix` reconstructs
-the shared male full-physics topology on every body/mix change and reset, scaling only
-the glottis port with the body (`port_len = 0.3·k`, `port_slit = 1.4·k`, CHIMERA's
-functional relations); every other network constant stays the shared male one.
+authors as above). On top of the imported files, this port's body-change paths scale
+only the glottis port with the body (`port_len = 0.3·k`, `port_slit = 1.4·k`,
+CHIMERA's functional relations); every other network constant stays the shared male
+one. `apply_mix_reset` (chimera_create and `chimera_reset`) reconstructs the shared
+male full-physics topology and re-lands it on the neutral shape; the body/mix change
+paths (`apply_mix_preserve`) morph in place instead — the calibrated tables, the
+anatomy's landmarks, the glottis port scaling and the control's body scale and source
+pitch are re-derived while the network's pressures/flows/wall state and glottis phase,
+the control's clock/score/articulators/gate/pitch glide and the live phoneme (its
+table rows re-pointed by IPA via `ch_phoneme_retarget`) all continue, so a sounding
+phoneme never stops on a body change and a same-value write changes nothing.
+
+One further port-level addition to the live-hold model: `chimera_transition` /
+`ch_phoneme_transition` hand a sounding phoneme over to a new one mid-note with
+co-articulation — the open tag's gestures ramp out at the current score clock
+(`ch_score_release`), no stop/affricate release behaviour plays, the voice gate is
+untouched, and a fresh tag installs the new phoneme's rows, gestures and hold span as
+`ch_phoneme_start` would, so pitch, pressure, glottis phase, articulator motion and
+the audio continue through the handover. CHIMERA's planner (and this port's
+`chimera_start`, which stops and releases the previous phoneme) has no equivalent;
+this is new code, not an upstream behaviour.
 
 `../LICENSE` (the repository root) is human-maintained and is not altered by agents.

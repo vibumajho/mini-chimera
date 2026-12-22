@@ -385,7 +385,8 @@ static void scenario_bodies(void)
 
 /* 46 checks — the atomic body-mix setter: identical audio to sequential gender/age,
  * both clamps, non-finite/NULL rejection with state untouched, default-vs-explicit
- * pitch, source preservation, active-phoneme stop into exact rest */
+ * pitch, source preservation, and a sounding phoneme continuing through the mix (the
+ * seamless body morph) */
 static void scenario_body_mix(void)
 {
     Chimera *c = chimera_create();
@@ -437,12 +438,406 @@ static void scenario_body_mix(void)
     CHECK(chimera_set_body_mix(c, 0.6f, 0.2f) == CHIMERA_OK);
     CHECK(chimera_get_parameter(c, CHIMERA_PARAM_GLIDE) == 0.2f);
     CHECK(chimera_get_parameter(c, CHIMERA_PARAM_BREATHINESS) == 0.4f);
-    /* an active phoneme stops, and rest is exact */
+    /* a sounding phoneme continues through the change: the seamless body morph (still
+     * started, finite, audible) */
     CHECK(chimera_start(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
     CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
     CHECK(buf_max_abs(g_buf, 4410) > 1e-4);
     CHECK(chimera_set_body_mix(c, 0.4f, 0.6f) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(chimera_render(c, g_buf, 8820) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 8820) && buf_rms(g_buf, 220, 8820) > 0.003);
+    chimera_destroy(c);
+}
+
+/* ------------------------------------------------------- the body morph --- */
+
+/* the audio state, score layout and phoneme scalars a body morph must preserve (the
+ * phoneme's table pointers and the gesture targets are what a real change legitimately
+ * re-points, so they are compared separately) */
+typedef struct {
+    ch_glottis_t glottis;
+    ch_real t, p[CH_MAXN], wall_y[CH_MAXN], wall_v[CH_MAXN], u[CH_MAXB], mom[CH_MAXB];
+    uint32_t voice_rng;
+    ch_real clock, gate, f0, p_lung;
+    int score_n;
+    uint32_t dropped;
+    ch_gesture_t score[CH_SCORE_CAP];
+    ch_phoneme_state_t phon;
+    double pitch;
+} morph_snap_t;
+
+static void morph_snap(const Chimera *c, morph_snap_t *s)
+{
+    int i;
+    memset(s, 0, sizeof *s);
+    s->glottis = c->voice.glottis;
+    s->t = c->voice.t;
+    s->voice_rng = c->voice.rng;
+    for (i = 0; i < CH_MAXN; i++) {
+        s->p[i] = c->voice.p[i];
+        s->wall_y[i] = c->voice.wall_y[i];
+        s->wall_v[i] = c->voice.wall_v[i];
+    }
+    for (i = 0; i < CH_MAXB; i++) {
+        s->u[i] = c->voice.u[i];
+        s->mom[i] = c->voice.mom[i];
+    }
+    s->clock = c->ctrl.clock;
+    s->gate = c->ctrl.gate;
+    s->f0 = c->ctrl.f0;
+    s->p_lung = c->ctrl.p_lung;
+    s->score_n = c->ctrl.score.n;
+    s->dropped = c->ctrl.score.dropped;
+    for (i = 0; i < c->ctrl.score.n; i++)
+        s->score[i] = c->ctrl.score.g[i];
+    s->phon = c->phon;
+    s->pitch = c->pitch;
+}
+
+/* the network's pressures, branch flows, wall state and glottis, plus the control's
+ * clock/gate/pitch-glide/lung pressure: everything a morph rides through untouched */
+static int audio_state_equal(const morph_snap_t *a, const morph_snap_t *b)
+{
+    return a->t == b->t && a->voice_rng == b->voice_rng
+        && memcmp(a->p, b->p, sizeof a->p) == 0
+        && memcmp(a->wall_y, b->wall_y, sizeof a->wall_y) == 0
+        && memcmp(a->wall_v, b->wall_v, sizeof a->wall_v) == 0
+        && memcmp(a->u, b->u, sizeof a->u) == 0
+        && memcmp(a->mom, b->mom, sizeof a->mom) == 0
+        && memcmp(&a->glottis, &b->glottis, sizeof a->glottis) == 0
+        && a->clock == b->clock && a->gate == b->gate && a->f0 == b->f0 && a->p_lung == b->p_lung;
+}
+
+/* == with NaN == NaN (the gestures' unset speed/release_hold are NaN) */
+static int req(ch_real a, ch_real b)
+{
+    return a == b || (a != a && b != b);
+}
+
+/* the score's layout: count, drops and every gesture's t0/t1/ramps/strength/speed/
+ * release_hold/tag (targets excluded: a real change re-targets them) */
+static int score_timing_equal(const morph_snap_t *a, const morph_snap_t *b)
+{
+    int i;
+    if (a->score_n != b->score_n || a->dropped != b->dropped)
+        return 0;
+    for (i = 0; i < a->score_n; i++) {
+        const ch_gesture_t *x = &a->score[i], *y = &b->score[i];
+        if (!req(x->t0, y->t0) || !req(x->t1, y->t1) || !req(x->ramp_in, y->ramp_in) || !req(x->ramp_out, y->ramp_out)
+            || !req(x->strength, y->strength) || !req(x->speed, y->speed) || !req(x->release_hold, y->release_hold)
+            || !req(x->tag, y->tag))
+            return 0;
+    }
+    return 1;
+}
+
+/* the phoneme's live state except its table rows (they re-point on a real change) */
+static int phon_state_equal(const morph_snap_t *a, const morph_snap_t *b)
+{
+    const ch_phoneme_state_t *x = &a->phon, *y = &b->phon;
+    return x->active == y->active && x->next_tag == y->next_tag && x->tag == y->tag
+        && x->hold_end == y->hold_end && x->tap_end == y->tap_end && x->sustainable == y->sustainable
+        && x->is_vowel == y->is_vowel && x->dip == y->dip && x->trill == y->trill
+        && x->manner == y->manner && x->voiced == y->voiced && x->nasal == y->nasal
+        && x->glottal == y->glottal && x->trill_next == y->trill_next;
+}
+
+/* 121 checks — the seamless body morph: body/mix changes while a phoneme sounds do not
+ * stop it and do not reset the audio state (pressures, flows, wall, glottis phase,
+ * gate, clock, hold_end, tags, score timing); the phoneme's rows and its same-tag
+ * gestures re-target to the new body's tables (diphthong parts included) with the
+ * special targets keeping their meaning (alveolar constants, nasal velum, source
+ * controls, trill neutral opens); a same-value write is a full no-op; sequential
+ * gender+age matches one atomic mix with no phoneme; a release tail keeps playing; a
+ * reset still stops and resets on the morphed body. */
+static void scenario_body_morph(void)
+{
+    morph_snap_t snap, after;
+    ch_phoneme_ref_t ref;
+    Chimera *c, *c2;
+    ch_control_t *ctl;
+    ch_phoneme_state_t *ph;
+    int i, k, ok;
+
+    /* --- a held vowel through individual and atomic changes --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_rms(g_buf, 220, 4410) > 0.005);
+    morph_snap(c, &snap);
+    /* individual: gender */
+    CHECK(chimera_set_parameter(c, CHIMERA_PARAM_GENDER, 1.0f) == CHIMERA_OK);
+    CHECK(chimera_get_body(c) == CHIMERA_BODY_FEMALE);
+    CHECK(chimera_is_started(c) == 1);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));
+    CHECK(score_timing_equal(&snap, &after));
+    CHECK(phon_state_equal(&snap, &after));
+    CHECK(ch_phoneme_resolve(&c->tab, "\xc9\x91", &ref) == 1 && ref.valid && ph->vow == ref.vow);
+    {
+        int vow_ok = 0, breath_kept = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            if ((uint32_t)g->tag != ph->tag)
+                continue;
+            if (g->targets[CH_BREATH] == g->targets[CH_BREATH])
+                breath_kept = g->targets[CH_BREATH] == 1.0;
+            else {
+                vow_ok = 1;
+                for (k = 0; k < CH_NARTIC; k++)
+                    if (!req(g->targets[k], ref.vow->t[k]))
+                        vow_ok = 0;
+            }
+        }
+        CHECK(vow_ok && breath_kept);
+    }
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410));
+    CHECK(buf_rms(g_buf, 220, 4410) > 0.005);
+    /* individual: age */
+    morph_snap(c, &snap);
+    CHECK(chimera_set_parameter(c, CHIMERA_PARAM_AGE, 1.0f) == CHIMERA_OK);
+    CHECK(chimera_get_body(c) == CHIMERA_BODY_CHILD);
+    CHECK(chimera_is_started(c) == 1);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));
+    CHECK(score_timing_equal(&snap, &after));
+    CHECK(phon_state_equal(&snap, &after));
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 220, 4410) > 0.005);
+    /* atomic: a blend while sounding */
+    morph_snap(c, &snap);
+    CHECK(chimera_set_body_mix(c, 0.25f, 0.75f) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));
+    CHECK(score_timing_equal(&snap, &after));
+    CHECK(phon_state_equal(&snap, &after));
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 220, 4410) > 0.003);
+    chimera_destroy(c);
+
+    /* --- a held diphthong: both parts retarget to the new body's rows --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "a\xc9\xaa") == CHIMERA_OK);   /* "aɪ" */
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(ph->dip == 1);
+    morph_snap(c, &snap);
+    CHECK(chimera_set_body(c, CHIMERA_BODY_CHILD) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tab == &c->tab && ph->def == 0 && ph->is_vowel == 1);
+    CHECK(ch_phoneme_resolve(&c->tab, "a\xc9\xaa", &ref) == 1 && ref.valid);
+    CHECK(ph->vow == ref.vow && ph->vow2 == ref.vow2);
+    {
+        int first_ok = 0, second_ok = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            int artic = 1;
+            if ((uint32_t)g->tag != ph->tag)
+                continue;
+            for (k = CH_NARTIC; k < CH_NCONTROL; k++)
+                if (g->targets[k] == g->targets[k])
+                    artic = 0;   /* the breath gesture */
+            if (!artic)
+                continue;
+            if ((double)g->t1 < (double)ph->hold_end - 0.05) {
+                first_ok = 1;   /* the finite first component */
+                for (k = 0; k < CH_NARTIC; k++)
+                    if (!req(g->targets[k], ref.vow->t[k]))
+                        first_ok = 0;
+            } else {
+                second_ok = 1;   /* the sustaining second component */
+                for (k = 0; k < CH_NARTIC; k++)
+                    if (!req(g->targets[k], ref.vow2->t[k]))
+                        second_ok = 0;
+            }
+        }
+        CHECK(first_ok && second_ok);
+    }
+    morph_snap(c, &after);
+    CHECK(score_timing_equal(&snap, &after));
+    CHECK(phon_state_equal(&snap, &after));
+    CHECK(audio_state_equal(&snap, &after));
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 220, 4410) > 0.003);
+    chimera_destroy(c);
+
+    /* --- a nasal: the velum posture and the source controls keep their meaning --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "m") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    morph_snap(c, &snap);
+    CHECK(chimera_set_body_mix(c, 0.5f, 0.5f) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    morph_snap(c, &after);
+    CHECK(score_timing_equal(&snap, &after));
+    CHECK(phon_state_equal(&snap, &after));
+    {
+        int velum_kept = 0, breath_kept = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            if ((uint32_t)g->tag != ph->tag)
+                continue;
+            if (g->targets[CH_VELUM] == g->targets[CH_VELUM])
+                velum_kept = g->targets[CH_VELUM] == 0.45;
+            if (g->targets[CH_BREATH] == g->targets[CH_BREATH])
+                breath_kept = g->targets[CH_BREATH] == 1.0;
+        }
+        CHECK(velum_kept && breath_kept);
+    }
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 220, 4410) > 0.002);
+    chimera_destroy(c);
+
+    /* --- a trill: the neutral open halves keep; the bursts follow the new row --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "r") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 13230) == CHIMERA_OK);   /* a few bursts in */
+    morph_snap(c, &snap);
+    CHECK(chimera_set_body(c, CHIMERA_BODY_FEMALE) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    CHECK((double)ph->trill_next == (double)snap.phon.trill_next);
+    CHECK(ch_phoneme_resolve(&c->tab, "r", &ref) == 1 && ref.valid && ph->def == ref.def);
+    {
+        int n_open = 0, n_burst = 0, burst_bad = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            int dom_match = 1, neutral = 1, has_artic = 0;
+            if ((uint32_t)g->tag != ph->tag)
+                continue;
+            for (k = 0; k < CH_NARTIC; k++) {
+                if (g->targets[k] != g->targets[k]) {
+                    if (ref.def->dominant & (1u << k))
+                        dom_match = 0;
+                } else {
+                    has_artic = 1;
+                    if (!(ref.def->dominant & (1u << k)))
+                        dom_match = 0;
+                    if (g->targets[k] != CH_NEUTRAL[k])
+                        neutral = 0;
+                }
+            }
+            if (!has_artic)
+                continue;   /* the breath */
+            if (dom_match && neutral) {
+                n_open++;   /* the neutral open half, kept */
+                continue;
+            }
+            n_burst++;
+            for (k = 0; k < CH_NARTIC; k++)
+                if (g->targets[k] == g->targets[k] && !req(g->targets[k], ref.def->t[k]))
+                    burst_bad = 1;   /* a burst key off the new row */
+        }
+        CHECK(n_open >= 1 && n_burst >= 1 && burst_bad == 0);
+    }
+    morph_snap(c, &after);
+    CHECK(score_timing_equal(&snap, &after));
+    CHECK(phon_state_equal(&snap, &after));
+    CHECK(chimera_render(c, g_buf, 13230) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 13230) && buf_rms(g_buf, 220, 13230) > 0.01);
+    chimera_destroy(c);
+
+    /* --- a release tail: stopped, then a body change mid-tail keeps it playing --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "t") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    chimera_stop(c);
     CHECK(chimera_is_started(c) == 0);
+    CHECK(chimera_render(c, g_buf, 64) == CHIMERA_OK);   /* into the aspiration */
+    morph_snap(c, &snap);
+    CHECK(chimera_set_body_mix(c, 0.2f, 0.8f) == CHIMERA_OK);
+    CHECK(ch_phoneme_resolve(&c->tab, "t", &ref) == 1 && ref.valid);
+    CHECK(ph->def == ref.def && ph->tab == &c->tab);   /* the tail's rows re-pointed */
+    CHECK(ph->active == 0);
+    morph_snap(c, &after);
+    CHECK(score_timing_equal(&snap, &after));   /* the tail's gestures keep their timing */
+    CHECK(phon_state_equal(&snap, &after));
+    CHECK(chimera_render(c, g_buf, 4000) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4064));
+    CHECK(buf_max_abs(g_buf + 64, 3936) > 1e-4);   /* the aspiration played on */
+    chimera_destroy(c);
+
+    /* --- a same-value write is a full no-op --- */
+    c = chimera_create();
+    c2 = chimera_create();
+    CHECK(c != NULL);
+    CHECK(c2 != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "\xc9\x91") == CHIMERA_OK);
+    CHECK(chimera_start(c2, "\xc9\x91") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(chimera_render(c2, g_buf2, 4410) == CHIMERA_OK);
+    morph_snap(c, &snap);
+    CHECK(chimera_set_body_mix(c, 0.0f, 0.0f) == CHIMERA_OK);    /* already the values */
+    CHECK(chimera_set_body(c, CHIMERA_BODY_MALE) == CHIMERA_OK); /* already the body */
+    CHECK(chimera_set_parameter(c, CHIMERA_PARAM_GENDER, 0.0f) == CHIMERA_OK);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));
+    CHECK(score_timing_equal(&snap, &after));
+    CHECK(phon_state_equal(&snap, &after));
+    CHECK(snap.pitch == after.pitch);
+    CHECK(ph->def == snap.phon.def && ph->vow == snap.phon.vow && ph->tab == snap.phon.tab);
+    {
+        int same = 1;
+        for (i = 0; i < ctl->score.n; i++)
+            if (memcmp(ctl->score.g[i].targets, snap.score[i].targets, sizeof snap.score[i].targets) != 0)
+                same = 0;
+        CHECK(same);
+    }
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(chimera_render(c2, g_buf2, 4410) == CHIMERA_OK);
+    CHECK(memcmp(g_buf, g_buf2, 4410 * (int)sizeof(float)) == 0);   /* audio unperturbed */
+    chimera_destroy(c);
+    chimera_destroy(c2);
+
+    /* --- sequential gender+age == one atomic mix, no phoneme --- */
+    c = chimera_create();
+    c2 = chimera_create();
+    CHECK(c != NULL);
+    CHECK(c2 != NULL);
+    CHECK(chimera_set_parameter(c, CHIMERA_PARAM_GENDER, 0.3f) == CHIMERA_OK);
+    CHECK(chimera_set_parameter(c, CHIMERA_PARAM_AGE, 0.7f) == CHIMERA_OK);
+    CHECK(chimera_set_body_mix(c2, 0.3f, 0.7f) == CHIMERA_OK);
+    CHECK(chimera_get_pitch(c) == chimera_get_pitch(c2));   /* the same default pitch */
+    CHECK(chimera_get_body(c) == CHIMERA_BODY_BLENDED && chimera_get_body(c2) == CHIMERA_BODY_BLENDED);
+    CHECK(chimera_start(c, "u") == CHIMERA_OK);
+    CHECK(chimera_start(c2, "u") == CHIMERA_OK);
+    ok = chimera_render(c, g_buf, 13230) == CHIMERA_OK && chimera_render(c2, g_buf2, 13230) == CHIMERA_OK;
+    CHECK(ok);
+    CHECK(memcmp(g_buf, g_buf2, 13230 * (int)sizeof(float)) == 0);
+    chimera_destroy(c);
+    chimera_destroy(c2);
+
+    /* --- reset still stops and resets, on the morphed body --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    CHECK(chimera_set_body_mix(c, 0.2f, 0.8f) == CHIMERA_OK);
+    CHECK(chimera_start(c, "\xc9\x91") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_max_abs(g_buf, 2205) > 1e-4);
+    morph_snap(c, &snap);
+    chimera_reset(c);
+    CHECK(chimera_is_started(c) == 0);
+    CHECK(chimera_get_parameter(c, CHIMERA_PARAM_GENDER) == 0.2f);
+    CHECK(chimera_get_parameter(c, CHIMERA_PARAM_AGE) == 0.8f);
+    CHECK(chimera_get_pitch(c) == (float)snap.pitch);   /* body and its pitch kept */
     CHECK(chimera_render(c, g_buf, 8820) == CHIMERA_OK);
     CHECK(buf_max_abs(g_buf, 8820) < 1e-9);
     chimera_destroy(c);
@@ -570,6 +965,326 @@ static void scenario_hold(void)
     CHECK(rcok);
     CHECK(chimera_render(c, g_buf, 64) == CHIMERA_OK);   /* still plays after the extension */
     CHECK(buf_all_finite(g_buf, 192));
+    chimera_destroy(c);
+}
+
+/* 115 checks — the mid-note phoneme transition (chimera_transition): a sounding
+ * phoneme hands over to a new one with co-articulation, not a retrigger — still
+ * started, the tag incremented, the old gestures ramped out exactly at the transition
+ * clock (no release behaviour, no gate change), the new rows/gestures/hold_end
+ * installed fresh, the audio state (pressures, flows, wall, glottis phase,
+ * clock/gate/pitch/lung pressure) and the articulators' x/v untouched, finite audible
+ * output straight through, and an incoming second selection not reinitializing the
+ * voice either; a held stop hands over without aspirating and its stop later plays
+ * the NEW phoneme's aspiration; fricative->vowel, diphthong and tap handovers (the
+ * tap ends intrinsically, hands over anyway); with nothing open it is exactly
+ * chimera_start (byte-identical audio, fresh and after a stop); an invalid symbol
+ * leaves every scrap of state untouched; a body change after a transition retargets
+ * the transition-installed gestures in place. Internal headers inspect the
+ * score/state. */
+static void scenario_phoneme_transition(void)
+{
+    morph_snap_t snap, snap2, after;
+    ch_phoneme_ref_t ref;
+    Chimera *c, *c2;
+    ch_control_t *ctl;
+    ch_phoneme_state_t *ph;
+    ch_real x_snap[CH_NARTIC], v_snap[CH_NARTIC];
+    uint32_t old_tag;
+    double old_clock;
+    int i, k, n, av_ok, ok;
+
+    /* --- a sustained vowel A->B mid-note: one note, two phonemes --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(buf_rms(g_buf, 220, 4410) > 0.005);
+    old_tag = ph->tag;
+    old_clock = (double)ctl->clock;
+    morph_snap(c, &snap);
+    for (k = 0; k < CH_NARTIC; k++) {
+        x_snap[k] = ctl->x[k];
+        v_snap[k] = ctl->v[k];
+    }
+    CHECK(chimera_transition(c, "i") == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);   /* the note never stopped */
+    CHECK(ph->tag == old_tag + 1 && ph->next_tag == ph->tag);
+    CHECK((double)ph->hold_end == old_clock + (double)CH_PHON_HOLD);   /* a fresh hold */
+    CHECK(ph->is_vowel == 1 && ph->dip == 0 && ph->def == 0);
+    CHECK(ch_phoneme_resolve(&c->tab, "i", &ref) == 1 && ref.valid && ph->vow == ref.vow
+          && ph->vow2 == 0);   /* the new row installed */
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));   /* pitch/gate/pressure/glottis phase/history */
+    av_ok = 1;
+    for (k = 0; k < CH_NARTIC; k++)
+        if (ctl->x[k] != x_snap[k] || ctl->v[k] != v_snap[k])
+            av_ok = 0;
+    CHECK(av_ok);   /* the articulators' motion was not touched either */
+    {
+        int old_kept = 0, old_over = 0, stray = 0, n_new = 0, sustain = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            if ((uint32_t)g->tag == old_tag) {
+                old_kept++;
+                if ((double)g->t1 > (double)ctl->clock + 1e-9)
+                    old_over = 1;   /* every old gesture ramps out at the handover */
+            } else if ((uint32_t)g->tag == ph->tag) {
+                n_new++;
+                if ((double)g->t1 >= (double)ph->hold_end - 0.05)
+                    sustain++;   /* the new gestures sustain to the new hold end */
+            } else
+                stray = 1;   /* nothing else appeared: no release behaviour */
+        }
+        CHECK(old_kept == 2 && old_over == 0);
+        CHECK(n_new >= 2 && sustain >= 2 && stray == 0);
+    }
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410));
+    CHECK(buf_rms(g_buf, 220, 4410) > 0.005);   /* audible straight through the handover */
+    /* the incoming second selection also does not reinitialize the voice */
+    morph_snap(c, &snap2);
+    CHECK(chimera_transition(c, "u") == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == old_tag + 2);
+    CHECK(ch_phoneme_resolve(&c->tab, "u", &ref) == 1 && ref.valid && ph->vow == ref.vow);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap2, &after));
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205) && buf_rms(g_buf, 110, 2205) > 0.003);
+    chimera_destroy(c);
+
+    /* --- a held stop's closure hands over without aspirating; its stop later plays
+     *     the NEW phoneme's aspiration --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "u") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(chimera_transition(c, "t") == CHIMERA_OK);   /* into a held stop closure */
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ch_phoneme_resolve(&c->tab, "t", &ref) == 1 && ref.valid && ph->def == ref.def
+          && ph->manner == CH_M_STOP && ph->sustainable == 1);
+    {
+        int aspiration = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            if ((uint32_t)g->tag == ph->tag && g->targets[CH_ABDUCTION] == g->targets[CH_ABDUCTION]
+                && g->targets[CH_ABDUCTION] == 0.36)
+                aspiration = 1;   /* the release behaviour must not fire on a transition */
+        }
+        CHECK(aspiration == 0);
+    }
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    {
+        double stop_clock = (double)ctl->clock;
+        chimera_stop(c);
+        CHECK(chimera_is_started(c) == 0);
+        n = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            if ((uint32_t)g->tag == ph->tag && g->targets[CH_ABDUCTION] == g->targets[CH_ABDUCTION]
+                && g->targets[CH_ABDUCTION] == 0.36 && (double)g->t0 == stop_clock
+                && fabs((double)g->t1 - stop_clock - 0.02) < 1e-9)
+                n++;   /* the new phoneme's aspiration, laid at the stop clock */
+        }
+        CHECK(n == 1);
+    }
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205));
+    CHECK(buf_max_abs(g_buf, 2205) > 1e-4);   /* the aspiration actually plays */
+    chimera_destroy(c);
+
+    /* --- consonant -> vowel inside the note --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "s") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    old_tag = ph->tag;
+    morph_snap(c, &snap);
+    CHECK(chimera_transition(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == old_tag + 1 && ph->is_vowel == 1);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205) && buf_rms(g_buf, 110, 2205) > 0.003);
+    chimera_destroy(c);
+
+    /* --- into a diphthong: both calibrated parts install under the new tag --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "\xc9\x9b") == CHIMERA_OK);   /* "ɛ" */
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    old_tag = ph->tag;
+    morph_snap(c, &snap);
+    CHECK(chimera_transition(c, "a\xc9\xaa") == CHIMERA_OK);   /* "aɪ" */
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == old_tag + 1 && ph->is_vowel == 1 && ph->dip == 1);
+    CHECK(ch_phoneme_resolve(&c->tab, "a\xc9\xaa", &ref) == 1 && ref.valid && ph->vow == ref.vow
+          && ph->vow2 == ref.vow2);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));
+    {
+        int first_ok = 0, second_ok = 0, breath_ok = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            if ((uint32_t)g->tag != ph->tag)
+                continue;
+            if (g->targets[CH_BREATH] == g->targets[CH_BREATH]) {
+                breath_ok = (double)g->t1 == (double)ph->hold_end;
+                continue;
+            }
+            if ((double)g->t1 < (double)ph->hold_end - 0.05) {
+                first_ok = 1;   /* the finite first component */
+                for (k = 0; k < CH_NARTIC; k++)
+                    if (!req(g->targets[k], ref.vow->t[k]))
+                        first_ok = 0;
+            } else {
+                second_ok = 1;   /* the sustaining second component */
+                for (k = 0; k < CH_NARTIC; k++)
+                    if (!req(g->targets[k], ref.vow2->t[k]))
+                        second_ok = 0;
+            }
+        }
+        CHECK(first_ok && second_ok && breath_ok);
+    }
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 110, 4410) > 0.003);
+    chimera_destroy(c);
+
+    /* --- into a tap: sounds within its intrinsic span, ends, hands over anyway --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    old_tag = ph->tag;
+    CHECK(chimera_transition(c, "\xc9\xbe") == CHIMERA_OK);   /* "ɾ" */
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == old_tag + 1 && ph->sustainable == 0 && ph->manner == CH_M_TAP);
+    CHECK(ch_phoneme_resolve(&c->tab, "\xc9\xbe", &ref) == 1 && ref.valid && ph->def == ref.def);
+    CHECK((double)ph->tap_end == (double)ctl->clock + (double)ref.def->dur + 0.09);
+    CHECK(chimera_render(c, g_buf, 8820) == CHIMERA_OK);   /* through the tap's span */
+    CHECK(buf_all_finite(g_buf, 8820));
+    CHECK(buf_max_abs(g_buf, 8820) > 1e-4);
+    CHECK(chimera_is_started(c) == 0);   /* the tap ended intrinsically */
+    CHECK(ph->active == 1);              /* but the phoneme slot is still open */
+    CHECK(chimera_transition(c, "\xc9\x91") == CHIMERA_OK);   /* hands over anyway */
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == old_tag + 2 && ph->sustainable == 1);
+    chimera_destroy(c);
+
+    /* --- invalid symbols: every scrap of state untouched --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "\xc9\x91") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    old_tag = ph->tag;
+    morph_snap(c, &snap);
+    for (k = 0; k < CH_NARTIC; k++) {
+        x_snap[k] = ctl->x[k];
+        v_snap[k] = ctl->v[k];
+    }
+    CHECK(chimera_transition(c, "zz") == CHIMERA_ERR_INVALID);
+    CHECK(chimera_transition(c, "") == CHIMERA_ERR_INVALID);
+    CHECK(chimera_transition(c, NULL) == CHIMERA_ERR_INVALID);
+    CHECK(chimera_transition(NULL, "\xc9\x91") == CHIMERA_ERR_INVALID);
+    CHECK(chimera_is_started(c) == 1);   /* untouched: still the old phoneme */
+    CHECK(ph->tag == old_tag);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));
+    CHECK(score_timing_equal(&snap, &after));   /* not even a ramp-out happened */
+    CHECK(phon_state_equal(&snap, &after));
+    {
+        int same = 1;
+        for (i = 0; i < ctl->score.n; i++)
+            if (memcmp(ctl->score.g[i].targets, snap.score[i].targets, sizeof snap.score[i].targets) != 0)
+                same = 0;
+        CHECK(same);
+    }
+    av_ok = 1;
+    for (k = 0; k < CH_NARTIC; k++)
+        if (ctl->x[k] != x_snap[k] || ctl->v[k] != v_snap[k])
+            av_ok = 0;
+    CHECK(av_ok);
+    chimera_destroy(c);
+
+    /* --- with no phoneme active it is exactly chimera_start: fresh, and again
+     *     after a stop, byte-identical audio to a started instance --- */
+    c = chimera_create();
+    c2 = chimera_create();
+    CHECK(c != NULL);
+    CHECK(c2 != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_transition(c, "\xc9\x91") == CHIMERA_OK);   /* nothing open yet */
+    CHECK(chimera_start(c2, "\xc9\x91") == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == 1);   /* the first tag, as a start would take */
+    ok = chimera_render(c, g_buf, 4410) == CHIMERA_OK && chimera_render(c2, g_buf2, 4410) == CHIMERA_OK;
+    CHECK(ok);
+    CHECK(memcmp(g_buf, g_buf2, 4410 * (int)sizeof(float)) == 0);
+    chimera_stop(c);
+    chimera_stop(c2);
+    ok = chimera_render(c, g_buf, 64) == CHIMERA_OK && chimera_render(c2, g_buf2, 64) == CHIMERA_OK;
+    CHECK(ok);   /* both tails in flight, identical */
+    CHECK(chimera_transition(c, "i") == CHIMERA_OK);   /* inactive again: still start-like */
+    CHECK(chimera_start(c2, "i") == CHIMERA_OK);
+    ok = chimera_render(c, g_buf, 4410) == CHIMERA_OK && chimera_render(c2, g_buf2, 4410) == CHIMERA_OK;
+    CHECK(ok);
+    CHECK(memcmp(g_buf, g_buf2, 4410 * (int)sizeof(float)) == 0);
+    chimera_destroy(c);
+    chimera_destroy(c2);
+
+    /* --- a body change after a transition retargets the new phoneme in place --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "\xc9\x91") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(chimera_transition(c, "i") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    morph_snap(c, &snap);
+    CHECK(chimera_set_body(c, CHIMERA_BODY_CHILD) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);   /* the transitioned note keeps sounding */
+    CHECK(ch_phoneme_resolve(&c->tab, "i", &ref) == 1 && ref.valid && ph->vow == ref.vow
+          && ph->tab == &c->tab);   /* the rows re-pointed by IPA, as any phoneme's */
+    morph_snap(c, &after);
+    CHECK(score_timing_equal(&snap, &after));
+    CHECK(phon_state_equal(&snap, &after));
+    CHECK(audio_state_equal(&snap, &after));
+    {
+        int vow_ok = 0, breath_kept = 0;
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            if ((uint32_t)g->tag != ph->tag)
+                continue;
+            if (g->targets[CH_BREATH] == g->targets[CH_BREATH])
+                breath_kept = g->targets[CH_BREATH] == 1.0;
+            else {
+                vow_ok = 1;
+                for (k = 0; k < CH_NARTIC; k++)
+                    if (!req(g->targets[k], ref.vow->t[k]))
+                        vow_ok = 0;
+            }
+        }
+        CHECK(vow_ok && breath_kept);   /* the transition-installed gestures re-target */
+    }
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205) && buf_rms(g_buf, 110, 2205) > 0.003);
     chimera_destroy(c);
 }
 
@@ -875,7 +1590,9 @@ static const struct {
     {"consonant", 50, scenario_consonant},
     {"bodies", 168, scenario_bodies},
     {"body_mix", 46, scenario_body_mix},
+    {"body_morph", 121, scenario_body_morph},
     {"hold", 27, scenario_hold},
+    {"phoneme_transition", 115, scenario_phoneme_transition},
     {"catalog", 124, scenario_catalog},
     {"phoneme_info", 243, scenario_phoneme_info},
     {"determinism", 28, scenario_determinism},

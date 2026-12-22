@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// The C engine (another workspace member owns these sources): the public API
 /// is engine/include/chimera.h, the implementation lives in engine/src.
@@ -28,8 +29,29 @@ const raylib_sources = [_][]const u8{
     "raudio.c",
 };
 
+/// raylib draw modules for the AU-host static library: rcore itself comes
+/// from plugin/raylib/rcore_auhost.c (the custom platform backend, which
+/// #includes the vendored rcore.c); raudio and GLFW stay out entirely.
+const au_raylib_sources = [_][]const u8{
+    "rshapes.c",
+    "rtextures.c",
+    "rtext.c",
+};
+
+var minimum_macos14 = false;
+
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    // The component build opts into a deployment floor explicitly; ordinary
+    // standalone builds keep native target/framework discovery untouched.
+    minimum_macos14 = b.option(bool, "min-macos14", "Use macOS 14 deployment target and SDKROOT framework paths") orelse false;
+    const default_target: std.Target.Query = switch (builtin.target.os.tag) {
+        .macos => if (minimum_macos14)
+            .{ .os_version_min = .{ .semver = .{ .major = 14, .minor = 0, .patch = 0 } } }
+        else
+            .{},
+        else => .{},
+    };
+    const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
 
     const raylib = buildRaylib(b, target, optimize);
@@ -64,6 +86,10 @@ pub fn build(b: *std.Build) void {
     c_translate.addIncludePath(b.path("vendor/raylib/src"));
     c_translate.addIncludePath(b.path("vendor/raygui/src"));
     c_translate.addIncludePath(b.path("engine/include"));
+    // ChimeraUI.h is part of the translation so the exported Zig API and
+    // the shared UI consume the C header's own MCUIHost type.
+    c_translate.addIncludePath(b.path("SwiftPackages/MiniChimera/Sources/ChimeraUI/include"));
+    const c_bindings = c_translate.createModule();
 
     const gui_mod = b.createModule(.{
         .root_source_file = b.path("gui/src/main.zig"),
@@ -71,13 +97,16 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    gui_mod.addImport("c", c_translate.createModule());
+    gui_mod.addImport("c", c_bindings);
     gui_mod.addCSourceFile(.{ .file = b.path("gui/src/raygui_impl.c") });
     gui_mod.addIncludePath(b.path("vendor/raylib/src"));
     gui_mod.addIncludePath(b.path("vendor/raygui/src"));
     gui_mod.addIncludePath(b.path("engine/include"));
+    // raygui_impl.c compiles the ChimeraUI raygui cursor-state exports.
+    gui_mod.addIncludePath(b.path("SwiftPackages/MiniChimera/Sources/ChimeraUI/include"));
     gui_mod.linkLibrary(raylib);
     gui_mod.linkLibrary(engine);
+    addSDKFrameworkPath(gui_mod);
     const gui = b.addExecutable(.{
         .name = "mini-chimera",
         .root_module = gui_mod,
@@ -89,6 +118,74 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
+
+    // ChimeraUI static library for the Audio Unit host (the principal's
+    // final plugin format is an AU .component): the shared Zig UI exports
+    // (gui/src/api.zig over gui/src/ui.zig), raygui compiled once, and a
+    // project-owned custom raylib macOS backend — plugin/raylib/
+    // rcore_auhost.c, which #includes the vendored rcore.c with no
+    // PLATFORM_* macro (no GLFW) — plus the raylib draw modules. The build
+    // defines SUPPORT_CUSTOM_FRAME_CONTROL=1 (the host drives frames) and
+    // disables raudio (the AU renders audio itself). Unresolved engine
+    // CATALOG/metadata symbols (chimera_arpabet_*, chimera_phoneme_*,
+    // chimera_parameter_name/unit/range — instance-free functions the shared
+    // UI calls directly) are resolved by the host, which links the engine
+    // static library; the goal (verified by the direct-call audit in
+    // gui/src/ui.zig) is zero unresolved chimera INSTANCE symbols here.
+    // Installed as zig-out/lib/libChimeraUI.a; not part of the default
+    // build.
+    const plugin_ui_step = b.step("plugin-ui", "Build libChimeraUI.a: the shared Zig/raygui UI as a static library for the Audio Unit host");
+    if (target.result.os.tag != .macos) {
+        plugin_ui_step.dependOn(&b.addFail(b.fmt("plugin-ui: the AU-host raylib backend (plugin/raylib/rcore_auhost.c) targets macOS only (target: {s})", .{@tagName(target.result.os.tag)})).step);
+    } else {
+        const plugin_mod = b.createModule(.{
+            .root_source_file = b.path("gui/src/api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            // The AU host links this library with Swift/clang, not Zig, so
+            // no Zig UBSan runtime is available at that final link: C UB
+            // detection must be off (it would leave unresolved
+            // __ubsan_handle_* symbols in the archive).
+            .sanitize_c = .off,
+        });
+        plugin_mod.addImport("c", c_bindings);
+        plugin_mod.addCSourceFile(.{ .file = b.path("gui/src/raygui_impl.c") });
+        // The custom backend: rcore.c + rlgl + raymath + the platform
+        // functions all come from this one TU.
+        plugin_mod.addCSourceFile(.{ .file = b.path("plugin/raylib/rcore_auhost.c") });
+        plugin_mod.addCSourceFiles(.{
+            .root = b.path("vendor/raylib/src"),
+            .files = &au_raylib_sources,
+        });
+        plugin_mod.addIncludePath(b.path("vendor/raylib/src"));
+        plugin_mod.addIncludePath(b.path("vendor/raygui/src"));
+        plugin_mod.addIncludePath(b.path("engine/include"));
+        plugin_mod.addIncludePath(b.path("SwiftPackages/MiniChimera/Sources/ChimeraUI/include"));
+        // No PLATFORM_* macro: rcore_auhost.c IS the platform backend.
+        plugin_mod.addCMacro("GRAPHICS_API_OPENGL_33", "");
+        plugin_mod.addCMacro("SUPPORT_CUSTOM_FRAME_CONTROL", "1");
+        plugin_mod.addCMacro("SUPPORT_MODULE_RSHAPES", "1");
+        plugin_mod.addCMacro("SUPPORT_MODULE_RTEXTURES", "1");
+        plugin_mod.addCMacro("SUPPORT_MODULE_RTEXT", "1");
+        plugin_mod.addCMacro("SUPPORT_MODULE_RMODELS", "0");
+        plugin_mod.addCMacro("SUPPORT_MODULE_RAUDIO", "0");
+        plugin_mod.addCMacro("SUPPORT_GESTURES_SYSTEM", "0");
+        plugin_mod.addCMacro("SUPPORT_MOUSE_GESTURES", "0");
+        plugin_mod.addCMacro("SUPPORT_SCREEN_CAPTURE", "0");
+        plugin_mod.addCMacro("SUPPORT_AUTOMATION_EVENTS", "0");
+        // GL procs load through CoreFoundation's com.apple.opengl bundle
+        // (see rcore_auhost.c); no OpenGL framework linkage here.
+        plugin_mod.linkFramework("CoreFoundation", .{});
+        addSDKFrameworkPath(plugin_mod);
+
+        const plugin_ui = b.addLibrary(.{
+            .name = "ChimeraUI",
+            .linkage = .static,
+            .root_module = plugin_mod,
+        });
+        plugin_ui_step.dependOn(&b.addInstallArtifact(plugin_ui, .{}).step);
+    }
 
     // Engine scenario test executable: built here, but its scenarios are never
     // run by the build system itself. `zig build test` builds it once and hands
@@ -188,11 +285,20 @@ fn buildRaylib(
         }
     }
 
+    addSDKFrameworkPath(mod);
     return b.addLibrary(.{
         .name = "raylib",
         .linkage = .static,
         .root_module = mod,
     });
+}
+
+/// When the component build supplies SDKROOT and a minimum macOS version,
+/// Zig's otherwise-native resolver also needs the SDK's explicit framework path.
+fn addSDKFrameworkPath(mod: *std.Build.Module) void {
+    if (!minimum_macos14) return;
+    // Zig prefixes this with --sysroot; an absolute SDK path would be doubled.
+    mod.addFrameworkPath(.{ .cwd_relative = "/System/Library/Frameworks" });
 }
 
 /// libm is separate on Linux; on macOS and the BSDs math lives in libSystem.

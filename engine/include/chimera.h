@@ -11,7 +11,9 @@
  * Live hold model: chimera_start() opens one phoneme (a single ARPAbet phone or IPA
  * symbol); vowels and sustainable consonants hold until chimera_stop(), which adds the
  * release behaviour (a stop's aspiration, an affricate's fricative release). Taps end
- * intrinsically; trills are scheduled incrementally. There is no word/phrase/sentence
+ * intrinsically; trills are scheduled incrementally. chimera_transition() moves the
+ * sounding phoneme to a new one mid-note with co-articulation (no stop, no release
+ * behaviour), where chimera_start() would retrigger. There is no word/phrase/sentence
  * scheduling and no host-clock IO: synthesis time advances only as chimera_render() is
  * called, so the caller owns time.
  *
@@ -60,17 +62,22 @@ typedef enum ChimeraBody {
 /* Switch the body: the anatomy's geometry, the control's body scale and the calibrated
  * phoneme tables follow. The airway's physics topology is the shared male one at
  * CHIMERA_SAMPLE_RATE (principal's decision for this PoC). MALE/FEMALE/CHILD set the mix
- * to that whole body; BLENDED keeps the current gender/age mix. The articulation returns
- * to neutral; an active phoneme stops. An explicitly set pitch is preserved. */
+ * to that whole body; BLENDED keeps the current gender/age mix. The change is a seamless
+ * morph: a sounding phoneme keeps sounding (its table rows and its gestures follow the
+ * new body's calibrated tables, timing untouched), a release tail keeps playing, and the
+ * audio state — pressures, glottis phase, gate, pitch glide, score timing — is
+ * preserved; a same-value write changes nothing at all. An explicitly set pitch is
+ * preserved; otherwise the pitch follows the new body. */
 int chimera_set_body(Chimera *c, ChimeraBody body);
 ChimeraBody chimera_get_body(const Chimera *c);
 
 /* Set both blend controls atomically: gender 0 male -> 1 female, age 0 adult ->
- * 1 child. Finite values are clamped to 0..1; both are stored and the mix is rebuilt
- * exactly once — the same effect as the individual gender/age changes: the
- * articulation returns to neutral, an active phoneme stops, an explicitly set pitch
- * and all source parameters are preserved. A NULL handle or a non-finite value is
- * rejected with the state untouched. */
+ * 1 child. Finite values are clamped to 0..1; both are stored and the mix morphs
+ * exactly once — the same effect as the individual gender/age changes: a sounding
+ * phoneme keeps sounding (a seamless morph through the new mix's tables), the audio
+ * state is preserved, and an explicitly set pitch and all source parameters are kept.
+ * A same-value write changes nothing. A NULL handle or a non-finite value is rejected
+ * with the state untouched. */
 int chimera_set_body_mix(Chimera *c, float gender, float age);
 
 /* ---------------------------------------------------------------------- pitch --- */
@@ -90,6 +97,18 @@ int chimera_phoneme_valid(const char *single_arpabet_or_ipa);
 /* Open a phoneme. Any previous phoneme is stopped first (with its release behaviour).
  * 0 on success, negative on an invalid symbol (the engine state is then untouched). */
 int chimera_start(Chimera *c, const char *single_arpabet_or_ipa);
+/* Move the sounding phoneme to a new one inside the same note: co-articulation, not
+ * a retrigger. While a phoneme sounds, its gestures ramp out at the current score
+ * clock and the new phoneme's take over — no release behaviour plays (a held stop
+ * does not aspirate, an affricate does not release) and the voice gate is never
+ * touched, so pitch, pressure, glottis phase, articulator motion and the audio
+ * continue seamlessly through the handover. The new phoneme is installed fresh (new
+ * tag, gestures, rows, hold span) and then behaves normally: its stop adds its own
+ * release, taps end intrinsically, trills schedule their bursts. With no phoneme
+ * sounding this is exactly chimera_start — which differs by stopping and releasing
+ * the previous phoneme (a note retrigger). 0 on success, negative on an invalid
+ * symbol (the engine state is then untouched). */
+int chimera_transition(Chimera *c, const char *single_arpabet_or_ipa);
 /* Close the current phoneme: its gestures release and the release behaviour plays
  * (voiceless stops aspirate, affricates release through their fricative). */
 void chimera_stop(Chimera *c);
@@ -205,8 +224,9 @@ float chimera_get_parameter(const Chimera *c, ChimeraParameter p);
  * the tongue tip's target follows its rest position unless a phoneme holds it).
  * Sources/gender/age: the value set. */
 /* Set a parameter. Non-finite values and bad enums are rejected; finite values outside
- * the parameter's range are clamped into it. Gender/age changes re-seat the mix (the
- * articulation returns to neutral; pitch is preserved). */
+ * the parameter's range are clamped into it. Gender/age changes morph the mix in place
+ * (the same seamless morph as chimera_set_body_mix: a sounding phoneme keeps sounding;
+ * pitch is preserved). */
 int chimera_set_parameter(Chimera *c, ChimeraParameter p, float value);
 
 /* ----------------------------------------------------------------------- head --- */
