@@ -540,7 +540,8 @@ static int phon_state_equal(const morph_snap_t *a, const morph_snap_t *b)
         && x->hold_end == y->hold_end && x->tap_end == y->tap_end && x->sustainable == y->sustainable
         && x->is_vowel == y->is_vowel && x->dip == y->dip && x->trill == y->trill
         && x->manner == y->manner && x->voiced == y->voiced && x->nasal == y->nasal
-        && x->glottal == y->glottal && x->trill_next == y->trill_next;
+        && x->glottal == y->glottal && x->trill_next == y->trill_next
+        && x->previous_was_s == y->previous_was_s;
 }
 
 /* 121 checks — the seamless body morph: body/mix changes while a phoneme sounds do not
@@ -971,16 +972,19 @@ static void scenario_hold(void)
 /* 115 checks — the mid-note phoneme transition (chimera_transition): a sounding
  * phoneme hands over to a new one with co-articulation, not a retrigger — still
  * started, the tag incremented, the old gestures ramped out exactly at the transition
- * clock (no release behaviour, no gate change), the new rows/gestures/hold_end
- * installed fresh, the audio state (pressures, flows, wall, glottis phase,
- * clock/gate/pitch/lung pressure) and the articulators' x/v untouched, finite audible
- * output straight through, and an incoming second selection not reinitializing the
- * voice either; a held stop hands over without aspirating and its stop later plays
- * the NEW phoneme's aspiration; fricative->vowel, diphthong and tap handovers (the
- * tap ends intrinsically, hands over anyway); with nothing open it is exactly
- * chimera_start (byte-identical audio, fresh and after a stop); an invalid symbol
- * leaves every scrap of state untouched; a body change after a transition retargets
- * the transition-installed gestures in place. Internal headers inspect the
+ * clock (no gate change; these handovers carry no stop/affricate release because the
+ * outgoing phoneme is a vowel or a fricative here, and a finished tap hands over
+ * without one — the sequencing scenario covers the stop/affricate releases at live
+ * boundaries), the new rows/gestures/hold_end installed fresh, the audio state
+ * (pressures, flows, wall, glottis phase, clock/gate/pitch/lung pressure) and the
+ * articulators' x/v untouched, finite audible output straight through, and an
+ * incoming second selection not reinitializing the voice either; a held stop's
+ * closure hands over without aspirating and its stop later plays the NEW phoneme's
+ * aspiration; fricative->vowel, diphthong and tap handovers (the tap ends
+ * intrinsically, hands over anyway); with nothing open it is exactly chimera_start
+ * (byte-identical audio, fresh and after a stop); an invalid symbol leaves every
+ * scrap of state untouched; a body change after a transition retargets the
+ * transition-installed gestures in place. Internal headers inspect the
  * score/state. */
 static void scenario_phoneme_transition(void)
 {
@@ -1037,7 +1041,7 @@ static void scenario_phoneme_transition(void)
                 if ((double)g->t1 >= (double)ph->hold_end - 0.05)
                     sustain++;   /* the new gestures sustain to the new hold end */
             } else
-                stray = 1;   /* nothing else appeared: no release behaviour */
+                stray = 1;   /* nothing but the two tags appeared */
         }
         CHECK(old_kept == 2 && old_over == 0);
         CHECK(n_new >= 2 && sustain >= 2 && stray == 0);
@@ -1075,7 +1079,7 @@ static void scenario_phoneme_transition(void)
             const ch_gesture_t *g = &ctl->score.g[i];
             if ((uint32_t)g->tag == ph->tag && g->targets[CH_ABDUCTION] == g->targets[CH_ABDUCTION]
                 && g->targets[CH_ABDUCTION] == 0.36)
-                aspiration = 1;   /* the release behaviour must not fire on a transition */
+                aspiration = 1;   /* the held stop must not aspirate into the handover */
         }
         CHECK(aspiration == 0);
     }
@@ -1286,6 +1290,316 @@ static void scenario_phoneme_transition(void)
     CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
     CHECK(buf_all_finite(g_buf, 2205) && buf_rms(g_buf, 110, 2205) > 0.003);
     chimera_destroy(c);
+}
+
+/* ------------------------------------------------------------------ sequencing --- */
+
+/* the release behaviour's abduction puffs (the aspirated .36 burst, or the short
+ * .22 one) laid at an exact release clock under a given tag */
+static int count_puff(const ch_control_t *ctl, uint32_t tag, double t0, double target)
+{
+    int i, n = 0;
+    for (i = 0; i < ctl->score.n; i++) {
+        const ch_gesture_t *g = &ctl->score.g[i];
+        if ((uint32_t)g->tag == tag && g->targets[CH_ABDUCTION] == g->targets[CH_ABDUCTION]
+            && (double)g->targets[CH_ABDUCTION] == target && (double)g->t0 == t0)
+            n++;
+    }
+    return n;
+}
+
+/* the first such gesture, or NULL */
+static const ch_gesture_t *find_puff(const ch_control_t *ctl, uint32_t tag, double t0, double target)
+{
+    int i;
+    for (i = 0; i < ctl->score.n; i++) {
+        const ch_gesture_t *g = &ctl->score.g[i];
+        if ((uint32_t)g->tag == tag && g->targets[CH_ABDUCTION] == g->targets[CH_ABDUCTION]
+            && (double)g->targets[CH_ABDUCTION] == target && (double)g->t0 == t0)
+            return g;
+    }
+    return NULL;
+}
+
+/* 130 checks — phoneme sequencing across transitions: the outgoing stop/affricate
+ * releases at EVERY live handover under its own tag (an upstream adaptation — the
+ * weak consonant-boundary burst and the always-scheduled affricate release). k->vowel
+ * emits exactly one OLD-tag aspirated .36 release at the handover clock; s->k->vowel
+ * de-aspirates to the short unaspirated .22 release (the one-bit previous-was-s
+ * history, checked across transitions, and untouched by a mid-chain invalid symbol);
+ * k->t stop-to-stop takes the same weak .22 release, never the full .36; tʃ->vowel
+ * and tʃ->k play the affricate's fricative release under its old tag; a fresh
+ * chimera_start clears the history (the retriggered stop re-aspirates into the
+ * vowel); a body morph inside s->k->vowel keeps the context; a tap's expiry clears
+ * the history (s->tap->k->vowel re-aspirates); and a bounded rapid chain (~20
+ * transitions/s for ~1 s) stays finite with nothing dropped — only its final history
+ * value is asserted there, the dedicated cases proving the intermediate tracking.
+ * Internal headers inspect the score/state. */
+static void scenario_phoneme_sequencing(void)
+{
+    morph_snap_t snap, after;
+    const ch_gesture_t *p;
+    Chimera *c;
+    ch_control_t *ctl;
+    ch_phoneme_state_t *ph;
+    uint32_t old_tag, tag_k;
+    double hc, stop_clock;
+
+    /* --- k -> vowel: the outgoing stop aspirates under its OLD tag at the handover --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "k") == CHIMERA_OK);
+    CHECK(ph->previous_was_s == 0);   /* a fresh start clears the history */
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    old_tag = ph->tag;
+    hc = (double)ctl->clock;
+    CHECK(chimera_transition(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == old_tag + 1);
+    CHECK(ph->previous_was_s == 0);   /* re-derived from the outgoing k */
+    CHECK(count_puff(ctl, old_tag, hc, 0.36) == 1);   /* exactly one old-tag release */
+    CHECK(count_puff(ctl, old_tag, hc, 0.22) == 0);
+    p = find_puff(ctl, old_tag, hc, 0.36);
+    CHECK(p != NULL);
+    CHECK(fabs((double)p->t1 - hc - 0.02) < 1e-9);   /* the .02 VOT */
+    CHECK(fabs((double)p->ramp_in - 0.035) < 1e-9 && fabs((double)p->ramp_out - 0.045) < 1e-9);
+    CHECK(count_puff(ctl, ph->tag, hc, 0.36) == 0);   /* nothing on the new tag */
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 220, 4410) > 0.003);
+    chimera_destroy(c);
+
+    /* --- s -> k -> vowel: the history de-aspirates the handover release --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "s") == CHIMERA_OK);
+    CHECK(ph->previous_was_s == 0);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    old_tag = ph->tag;   /* s's tag */
+    hc = (double)ctl->clock;
+    CHECK(chimera_transition(c, "k") == CHIMERA_OK);   /* the outgoing s has no release */
+    tag_k = ph->tag;
+    CHECK(tag_k == old_tag + 1);
+    CHECK(ph->previous_was_s == 1);   /* derived from the outgoing s */
+    /* an invalid symbol mid-chain: rejected, the history untouched */
+    morph_snap(c, &snap);
+    CHECK(chimera_transition(c, "zz") == CHIMERA_ERR_INVALID);
+    CHECK(ph->previous_was_s == 1);
+    morph_snap(c, &after);
+    CHECK(phon_state_equal(&snap, &after));   /* (the comparator now covers the history) */
+    CHECK(count_puff(ctl, old_tag, hc, 0.36) == 0 && count_puff(ctl, old_tag, hc, 0.22) == 0);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    hc = (double)ctl->clock;
+    CHECK(chimera_transition(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(ph->tag == tag_k + 1);
+    CHECK(ph->previous_was_s == 0);   /* re-derived from the outgoing k */
+    CHECK(count_puff(ctl, tag_k, hc, 0.22) == 1);   /* the short unaspirated release */
+    p = find_puff(ctl, tag_k, hc, 0.22);
+    CHECK(p != NULL);
+    CHECK(fabs((double)p->t1 - hc - 0.005) < 1e-9);   /* the .005 short VOT */
+    CHECK(fabs((double)p->ramp_in - 0.02) < 1e-9 && fabs((double)p->ramp_out - 0.02) < 1e-9);
+    CHECK(count_puff(ctl, tag_k, hc, 0.36) == 0);   /* not the aspirated burst */
+    CHECK(count_puff(ctl, ph->tag, hc, 0.22) == 0 && count_puff(ctl, ph->tag, hc, 0.36) == 0);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 220, 4410) > 0.003);
+    chimera_destroy(c);
+
+    /* --- k -> t: stop-to-stop hands over with the weak unaspirated release --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "k") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    old_tag = ph->tag;
+    hc = (double)ctl->clock;
+    CHECK(chimera_transition(c, "t") == CHIMERA_OK);
+    CHECK(count_puff(ctl, old_tag, hc, 0.22) == 1);   /* the weak release, old tag */
+    p = find_puff(ctl, old_tag, hc, 0.22);
+    CHECK(p != NULL);
+    CHECK(fabs((double)p->t1 - hc - 0.005) < 1e-9);   /* the short .005 VOT */
+    CHECK(fabs((double)p->ramp_in - 0.02) < 1e-9 && fabs((double)p->ramp_out - 0.02) < 1e-9);
+    CHECK(count_puff(ctl, old_tag, hc, 0.36) == 0);   /* never full aspiration here */
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205));
+    chimera_destroy(c);
+
+    /* --- tʃ -> vowel: the affricate's fricative release under its old tag --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "t\xca\x83") == CHIMERA_OK);   /* "tʃ" */
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    old_tag = ph->tag;
+    hc = (double)ctl->clock;
+    CHECK(chimera_transition(c, "u") == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == old_tag + 1 && ph->is_vowel == 1);
+    p = find_puff(ctl, old_tag, hc + 0.008, 0.3);   /* the affricate's abduction puff */
+    CHECK(p != NULL);
+    CHECK(fabs((double)p->t1 - hc - 0.07) < 1e-9);   /* over the .07 release window */
+    {
+        ch_phoneme_ref_t rel;
+        int i, rel_oral = 0;
+        CHECK(ch_phoneme_resolve(&c->tab, "\xca\x83", &rel) == 1 && rel.valid
+              && rel.def != 0);   /* the release fricative ʃ */
+        for (i = 0; i < ctl->score.n; i++) {
+            const ch_gesture_t *g = &ctl->score.g[i];
+            int k, matches = 0;
+            if ((uint32_t)g->tag != old_tag)
+                continue;
+            if (g->targets[CH_ABDUCTION] == g->targets[CH_ABDUCTION])
+                continue;   /* the .3 puff, checked above */
+            if (fabs((double)g->t0 - hc) > 1e-9 || fabs((double)g->t1 - hc - 0.07) > 1e-9)
+                continue;   /* the release window's oral gestures */
+            for (k = 0; k < CH_NARTIC; k++)
+                if (g->targets[k] == g->targets[k] && req(g->targets[k], rel.def->t[k]))
+                    matches++;
+            if (matches >= 1)
+                rel_oral++;
+        }
+        CHECK(rel_oral >= 1);   /* the ʃ release gestures laid under the old tag */
+    }
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 220, 4410) > 0.003);
+    chimera_destroy(c);
+
+    /* --- tʃ -> k: the affricate releases intrinsically even into a closure --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "t\xca\x83") == CHIMERA_OK);   /* "tʃ" */
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    old_tag = ph->tag;
+    hc = (double)ctl->clock;
+    CHECK(chimera_transition(c, "k") == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 1);
+    CHECK(ph->tag == old_tag + 1);
+    p = find_puff(ctl, old_tag, hc + 0.008, 0.3);   /* the affricate's abduction puff */
+    CHECK(p != NULL);
+    CHECK(fabs((double)p->t1 - hc - 0.07) < 1e-9);   /* over the .07 release window */
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205));
+    chimera_destroy(c);
+
+    /* --- a fresh chimera_start clears the history: s -> k, retrigger k, aspirates --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "s") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(chimera_transition(c, "k") == CHIMERA_OK);
+    tag_k = ph->tag;
+    CHECK(ph->previous_was_s == 1);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    stop_clock = (double)ctl->clock;
+    CHECK(chimera_start(c, "k") == CHIMERA_OK);   /* the retrigger */
+    CHECK(count_puff(ctl, tag_k, stop_clock, 0.36) == 1);   /* the note-off release */
+    CHECK(ph->previous_was_s == 0);   /* cleared by the fresh start */
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);   /* the retriggered k holds */
+    hc = (double)ctl->clock;
+    old_tag = ph->tag;
+    CHECK(chimera_transition(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(count_puff(ctl, old_tag, hc, 0.36) == 1);   /* aspirated again */
+    CHECK(count_puff(ctl, old_tag, hc, 0.22) == 0);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205));
+    chimera_destroy(c);
+
+    /* --- a body morph inside s -> k -> vowel keeps the continuous-play context --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "s") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(chimera_transition(c, "k") == CHIMERA_OK);
+    tag_k = ph->tag;
+    CHECK(ph->previous_was_s == 1);
+    morph_snap(c, &snap);
+    CHECK(chimera_set_body(c, CHIMERA_BODY_FEMALE) == CHIMERA_OK);   /* a seamless morph */
+    CHECK(chimera_is_started(c) == 1);
+    morph_snap(c, &after);
+    CHECK(audio_state_equal(&snap, &after));   /* the morph resets nothing */
+    CHECK(ph->previous_was_s == 1);   /* the history survived the morph */
+    CHECK(ph->tab == &c->tab);   /* the rows re-pointed, as any morph does */
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205));
+    hc = (double)ctl->clock;
+    CHECK(chimera_transition(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(count_puff(ctl, tag_k, hc, 0.22) == 1);   /* still unaspirated */
+    CHECK(count_puff(ctl, tag_k, hc, 0.36) == 0);
+    CHECK(chimera_render(c, g_buf, 4410) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 4410) && buf_rms(g_buf, 220, 4410) > 0.003);
+    chimera_destroy(c);
+
+    /* --- s -> tap -> k -> vowel: the tap's expiry ends the chain (the tick clears
+     *     the history), the dead-tap handover emits no tap release, and the
+     *     k -> vowel release re-aspirates --- */
+    c = chimera_create();
+    CHECK(c != NULL);
+    ctl = &c->ctrl;
+    ph = &c->phon;
+    CHECK(chimera_start(c, "s") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(chimera_transition(c, "\xc9\xbe") == CHIMERA_OK);   /* "ɾ" */
+    tag_k = ph->tag;
+    CHECK(ph->previous_was_s == 1);   /* the s history rides into the sounding tap */
+    CHECK(chimera_render(c, g_buf, 8820) == CHIMERA_OK);   /* beyond the tap's span */
+    CHECK(chimera_is_started(c) == 0);   /* the tap expired */
+    CHECK(ph->previous_was_s == 0);   /* the expiry cleared the history (the tick) */
+    hc = (double)ctl->clock;
+    CHECK(chimera_transition(c, "k") == CHIMERA_OK);   /* the dead-tap handover */
+    CHECK(ph->tag == tag_k + 1);
+    CHECK(count_puff(ctl, tag_k, hc, 0.22) == 0 && count_puff(ctl, tag_k, hc, 0.36) == 0);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    hc = (double)ctl->clock;
+    old_tag = ph->tag;
+    CHECK(chimera_transition(c, "\xc9\x91") == CHIMERA_OK);   /* "ɑ" */
+    CHECK(count_puff(ctl, old_tag, hc, 0.36) == 1);   /* full aspiration: not suppressed */
+    CHECK(count_puff(ctl, old_tag, hc, 0.22) == 0);
+    CHECK(chimera_render(c, g_buf, 2205) == CHIMERA_OK);
+    CHECK(buf_all_finite(g_buf, 2205));
+    chimera_destroy(c);
+
+    /* --- a bounded rapid chain: ~20 transitions/s for ~1 s stays finite, drops nothing --- */
+    {
+        static const char *const CHAIN[] = {
+            "\xc9\x91", "k", "i", "t", "u", "s", "o", "m", "\xc9\x9b",
+            "t\xca\x83", "a", "n", "i", "p", "u", "f", "o", "l", "\xc3\xa6",
+            "g", "i",
+        };
+        const int CHAIN_N = (int)(sizeof CHAIN / sizeof CHAIN[0]);
+        Chimera *cc = chimera_create();
+        ch_control_t *ctl2;
+        ch_phoneme_state_t *ph2;
+        int j, ok_all = 1;
+        CHECK(cc != NULL);
+        CHECK(CHAIN_N == 21);   /* 1 start + 20 transitions over the ~1 s chain */
+        CHECK(CHAIN_N * 2205 <= MAX_FRAMES);
+        ctl2 = &cc->ctrl;
+        ph2 = &cc->phon;
+        for (j = 0; j < CHAIN_N; j++) {
+            int rc = j == 0 ? chimera_start(cc, CHAIN[j]) : chimera_transition(cc, CHAIN[j]);
+            if (rc != CHIMERA_OK || chimera_render(cc, g_buf + j * 2205, 2205) != CHIMERA_OK)
+                ok_all = 0;
+        }
+        CHECK(ok_all);
+        CHECK(buf_all_finite(g_buf, CHAIN_N * 2205));
+        CHECK(ctl2->score.dropped == 0);   /* the score held every gesture */
+        CHECK(chimera_is_started(cc) == 1);
+        CHECK(ph2->previous_was_s == 0);   /* the final link's re-derived value (the
+                                            * dedicated cases above prove the
+                                            * intermediate tracking) */
+        chimera_destroy(cc);
+    }
 }
 
 /* 124 checks — the ARPAbet catalog: exact count, every symbol non-NULL/nonempty/valid,
@@ -1593,6 +1907,7 @@ static const struct {
     {"body_morph", 121, scenario_body_morph},
     {"hold", 27, scenario_hold},
     {"phoneme_transition", 115, scenario_phoneme_transition},
+    {"phoneme_sequencing", 130, scenario_phoneme_sequencing},
     {"catalog", 124, scenario_catalog},
     {"phoneme_info", 243, scenario_phoneme_info},
     {"determinism", 28, scenario_determinism},

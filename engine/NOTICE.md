@@ -102,11 +102,28 @@ phoneme never stops on a body change and a same-value write changes nothing.
 One further port-level addition to the live-hold model: `chimera_transition` /
 `ch_phoneme_transition` hand a sounding phoneme over to a new one mid-note with
 co-articulation — the open tag's gestures ramp out at the current score clock
-(`ch_score_release`), no stop/affricate release behaviour plays, the voice gate is
-untouched, and a fresh tag installs the new phoneme's rows, gestures and hold span as
-`ch_phoneme_start` would, so pitch, pressure, glottis phase, articulator motion and
-the audio continue through the handover. CHIMERA's planner (and this port's
-`chimera_start`, which stops and releases the previous phoneme) has no equivalent;
-this is new code, not an upstream behaviour.
+(`ch_score_release`), the voice gate is untouched, and a fresh tag installs the new
+phoneme's rows, gestures and hold span as `ch_phoneme_start` would, so pitch,
+pressure, glottis phase, articulator motion and the audio continue through the
+handover. On top of that, the outgoing stop/affricate plays its release at the
+handover under its own tag, before the install, at every live boundary — into an
+open-airflow phoneme or into another closure alike. This is an upstream adaptation,
+not a literal import: the original planner always schedules an affricate's release
+(independent of the next segment) and FM-1's live path gives a voiceless stop the
+unaspirated short burst whenever the next segment is not a vowel. A voiceless stop
+aspirates fully only when the incoming phoneme is a vowel and the OUTGOING stop was
+not itself immediately preceded by "s" in the same continuous note — the one-bit
+history describes the stop's own predecessor (s→k→vowel de-aspirates the k), never
+the incoming vowel's; every other stop boundary takes the short unaspirated release,
+voiced stops use their short release and affricates their fricative release exactly
+as on stop. That one-bit "previous phoneme" history is
+only the immediate-neighbour fallback of FM-1's live path — not the original
+planner's broader word/onset/stress logic — and exists only within continuous play:
+it is cleared by start, stop, a tap's expiry during rendering, a handover from an
+already-finished tap (which hands over with no release behaviour) and by reset, and a
+body morph leaves it alone.
+CHIMERA's planner (and this port's `chimera_start`, which stops and releases the
+previous phoneme) has no equivalent for the mid-note handover itself; this is new
+code, not an upstream behaviour.
 
 `../LICENSE` (the repository root) is human-maintained and is not altered by agents.

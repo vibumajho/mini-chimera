@@ -443,9 +443,17 @@ int ch_phoneme_started(const ch_phoneme_state_t *st, ch_real now)
     return 1;
 }
 
-/* the release behaviour on stop (the planner's stop/affricate phonation, moved to the
- * release instant: PORT, live hold — the spoken path folds it into a segment duration) */
-static void release_behaviour(ch_phoneme_state_t *st, ch_control_t *c, ch_real now)
+/* the release behaviour (the planner's stop/affricate phonation, moved to the release
+ * instant: PORT, live hold — the spoken path folds it into a segment duration). `now`
+ * is the release clock; the gestures carry the phoneme state's current (outgoing)
+ * tag. `aspirated` only ever selects a voiceless stop's burst: 1 the full aspiration
+ * (chimera_stop), 0 the short unaspirated puff (a live handover — upstream
+ * ch_speech.c gives consonant boundaries this weak burst whenever the next segment is
+ * not a vowel; only a vowel boundary out of a stop that was not itself immediately
+ * preceded by "s" keeps the full one).
+ * Voiced stops always take the short path and an affricate its fricative release, as
+ * before. */
+static void release_behaviour(ch_phoneme_state_t *st, ch_control_t *c, ch_real now, int aspirated)
 {
     const ch_phon_t *d = st->def;
     const ch_phon_tab_t *tab = st->tab;
@@ -454,7 +462,7 @@ static void release_behaviour(ch_phoneme_state_t *st, ch_control_t *c, ch_real n
     if (d->glottal == CH_G_STOP)
         return;   /* the glottal stop releases through its own ramp */
     if (d->manner == CH_M_STOP) {
-        if (d->voiced)
+        if (d->voiced || !aspirated)
             one(c, now, now + CH_VOT_SHORT, R(0.02), R(0.02), R(6.0), CH_ABDUCTION, R(0.22), st->tag);
         else
             one(c, now, now + CH_VOT, R(0.035), R(0.045), R(6.0), CH_ABDUCTION, R(0.36), st->tag);
@@ -469,7 +477,9 @@ static void release_behaviour(ch_phoneme_state_t *st, ch_control_t *c, ch_real n
 
 /* install a resolved symbol as the live phoneme under a fresh tag (the layout
  * ch_phoneme_start and ch_phoneme_transition share): rows into st, the gestures over
- * the hold from `now`, the breath with them. The caller resolved `ref` already. */
+ * the hold from `now`, the breath with them. The caller resolved `ref` already and
+ * has established st->previous_was_s (install leaves the history alone: a start
+ * clears it, a live transition derives it from the outgoing phoneme). */
 static int phoneme_install(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab,
                            const ch_phoneme_ref_t *ref, ch_real now)
 {
@@ -520,6 +530,7 @@ int ch_phoneme_start(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_
         return -1;
     if (st->active)
         ch_phoneme_stop(st, c, now);   /* the previous phoneme closes with its release */
+    st->previous_was_s = 0;   /* a fresh start is a lifecycle break: no history */
     return phoneme_install(st, c, tab, &ref, now);
 }
 
@@ -531,14 +542,32 @@ int ch_phoneme_transition(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon
         return -1;
     if (!ch_phoneme_resolve(tab, sym, &ref) || !ref.valid)
         return -1;
-    if (!st->active)
-        return phoneme_install(st, c, tab, &ref, now);   /* nothing open: exactly a start */
+    if (!st->active) {
+        st->previous_was_s = 0;   /* nothing open: exactly a start, no history */
+        return phoneme_install(st, c, tab, &ref, now);
+    }
+    if (!ch_phoneme_started(st, now)) {
+        /* a finished tap still marked active hands over anyway, but this is a
+         * lifecycle break, not continuous play: no release behaviour, history cleared */
+        st->previous_was_s = 0;
+        ch_score_release(&c->score, (ch_real)st->tag, now);
+        return phoneme_install(st, c, tab, &ref, now);
+    }
     /* the co-articulated handover: the open tag's gestures ramp out at `now`
-     * (ch_score_release), but no release behaviour plays (a held stop does not
-     * aspirate, an affricate does not release) and the voice gate is not touched —
-     * the new phoneme's gestures, its breath included, take over under a fresh tag
-     * while the audio state (pressures, glottis, gate, pitch, articulators) continues */
+     * (ch_score_release) and the voice gate is not touched — the new phoneme's
+     * gestures, its breath included, take over under a fresh tag while the audio
+     * state (pressures, glottis, gate, pitch, articulators) continues. The outgoing
+     * stop/affricate always releases at `now` under the OLD tag (it still owns the
+     * closure), before phoneme_install replaces the state — into an open-airflow
+     * phoneme or into another closure alike (an upstream adaptation: FM-1's live path
+     * gives consonant boundaries the weak burst and the planner always schedules an
+     * affricate's release). A voiceless stop aspirates fully only into a vowel — and
+     * not when the stop itself was immediately preceded by "s" (the history stored
+     * from the OUTGOING phoneme's own predecessor, s→k→vowel); every other stop
+     * boundary takes the short unaspirated path. */
     ch_score_release(&c->score, (ch_real)st->tag, now);
+    release_behaviour(st, c, now, ref.is_vowel && !st->previous_was_s);
+    st->previous_was_s = !st->is_vowel && st->def && streq(st->def->ipa, "s");
     return phoneme_install(st, c, tab, &ref, now);
 }
 
@@ -547,15 +576,21 @@ void ch_phoneme_stop(ch_phoneme_state_t *st, ch_control_t *c, ch_real now)
     if (!st || !c || !st->active)
         return;
     ch_score_release(&c->score, (ch_real)st->tag, now);
-    release_behaviour(st, c, now);
+    release_behaviour(st, c, now, 1);   /* a note-off keeps the full aspiration */
     st->active = 0;
     st->trill = 0;
+    st->previous_was_s = 0;   /* a stop ends the continuous-play chain */
 }
 
 void ch_phoneme_tick(ch_phoneme_state_t *st, ch_control_t *c, ch_real now)
 {
     if (!st || !c || !st->active)
         return;
+    /* an expired tap (marked active only so a later transition can still hand over):
+     * its continuous-play history ends here, at the expiry the sounding chain broke —
+     * the dead-tap handover's own clear stays as a backstop */
+    if (!st->sustainable && now >= st->tap_end)
+        st->previous_was_s = 0;
     /* extend the hold in place long before the nominal span runs out (taps: no hold to
      * extend): every same-tag gesture that reaches the current hold end within the
      * release-lead epsilon slides by the extension, keeping its own offset — the oral

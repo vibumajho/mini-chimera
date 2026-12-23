@@ -12,10 +12,13 @@
  * symbol); vowels and sustainable consonants hold until chimera_stop(), which adds the
  * release behaviour (a stop's aspiration, an affricate's fricative release). Taps end
  * intrinsically; trills are scheduled incrementally. chimera_transition() moves the
- * sounding phoneme to a new one mid-note with co-articulation (no stop, no release
- * behaviour), where chimera_start() would retrigger. There is no word/phrase/sentence
- * scheduling and no host-clock IO: synthesis time advances only as chimera_render() is
- * called, so the caller owns time.
+ * sounding phoneme to a new one mid-note with co-articulation (no stop, no gate
+ * change; the outgoing stop/affricate plays its release under its old tag at every
+ * live handover — a voiceless stop aspirating fully only into a vowel when the stop
+ * itself was not immediately preceded by "s", as in s→k→vowel), where
+ * chimera_start() would retrigger. There is no word/phrase/sentence scheduling and no
+ * host-clock IO: synthesis time advances only as chimera_render() is called, so the
+ * caller owns time.
  *
  * All functions are instance-local and deterministic: two instances driven identically
  * produce identical output. Everything is guarded: invalid symbols, non-finite values
@@ -99,15 +102,25 @@ int chimera_phoneme_valid(const char *single_arpabet_or_ipa);
 int chimera_start(Chimera *c, const char *single_arpabet_or_ipa);
 /* Move the sounding phoneme to a new one inside the same note: co-articulation, not
  * a retrigger. While a phoneme sounds, its gestures ramp out at the current score
- * clock and the new phoneme's take over — no release behaviour plays (a held stop
- * does not aspirate, an affricate does not release) and the voice gate is never
- * touched, so pitch, pressure, glottis phase, articulator motion and the audio
- * continue seamlessly through the handover. The new phoneme is installed fresh (new
- * tag, gestures, rows, hold span) and then behaves normally: its stop adds its own
- * release, taps end intrinsically, trills schedule their bursts. With no phoneme
- * sounding this is exactly chimera_start — which differs by stopping and releasing
- * the previous phoneme (a note retrigger). 0 on success, negative on an invalid
- * symbol (the engine state is then untouched). */
+ * clock and the new phoneme's take over — the voice gate is never touched, so pitch,
+ * pressure, glottis phase, articulator motion and the audio continue seamlessly
+ * through the handover. The outgoing stop/affricate plays its release at the handover
+ * under its own tag, at every live boundary (into a vowel or into another closure
+ * alike): a voiceless stop aspirates fully only when the new phoneme is a vowel and
+ * the OUTGOING stop was not itself immediately preceded by "s" — the history
+ * describes the stop's own predecessor (s→k→vowel de-aspirates the k), never the
+ * incoming vowel's — every other stop boundary (into a consonant or closure, or out
+ * of an "s"-preceded stop) takes the short unaspirated release; voiced stops use
+ * their short release and affricates their fricative release, as on stop. This
+ * one-bit "previous phoneme" context exists only within continuous play: it is
+ * cleared by chimera_start, chimera_stop, a tap's expiry during rendering, a handover
+ * from an already-finished tap (which hands over with no release behaviour), and by
+ * chimera_reset. The new phoneme is
+ * installed fresh (new tag, gestures, rows, hold span) and then behaves normally: its
+ * stop adds its own release, taps end intrinsically, trills schedule their bursts.
+ * With no phoneme sounding this is exactly chimera_start — which differs by stopping
+ * and releasing the previous phoneme (a note retrigger). 0 on success, negative on an
+ * invalid symbol (the engine state is then untouched). */
 int chimera_transition(Chimera *c, const char *single_arpabet_or_ipa);
 /* Close the current phoneme: its gestures release and the release behaviour plays
  * (voiceless stops aspirate, affricates release through their fricative). */

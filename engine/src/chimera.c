@@ -18,8 +18,11 @@
  *     shared topology), and ch_control_step drives it; ch_tract_targets feeds ch_block;
  *   - ch_phoneme.c (extracted from ch_speech.c) turns one symbol into a live gestural
  *     hold on ch_control's score, released by stop or handed to a new phoneme
- *     mid-note by chimera_transition (the old tag ramps out, no release behaviour,
- *     the audio state continues);
+ *     mid-note by chimera_transition (the old tag ramps out; the outgoing
+ *     stop/affricate releases under its old tag at every live handover — a voiceless
+ *     stop aspirating fully only into a vowel when the stop itself was not
+ *     immediately preceded by "s" (s→k→vowel), the one-bit history — and the audio
+ *     state continues);
  *   - rendering chunks internally so any caller frame_count works (a control step every
  *     VM_CTRL = 64 samples, as CHIMERA's).
  *

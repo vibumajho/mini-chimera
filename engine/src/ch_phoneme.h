@@ -14,7 +14,9 @@
  *     gestures; stop releases them, and ch_phoneme_tick extends the hold's sustaining
  *     gestures in place long before a 30 s hold could ever run out);
  *   - stop/affricate release behaviour is added on stop (aspiration / fricative release),
- *     never scaled by a held duration;
+ *     never scaled by a held duration — and at every live transition, where the
+ *     outgoing stop/affricate releases under its own tag at the handover (see
+ *     ch_phoneme_transition);
  *   - taps end intrinsically (their table duration);
  *   - trills are scheduled incrementally, a few bursts ahead of the clock, so a long
  *     hold cannot overflow the gestural score.
@@ -105,6 +107,17 @@ typedef struct {
     int sustainable;         /* 1: holds until stop; 0: a tap */
     int is_vowel, dip, trill;
     int manner, voiced, nasal, glottal;
+    int previous_was_s;      /* one-bit continuous-play history: 1 when the phoneme
+                              * immediately before the current one — in an unbroken
+                              * chain of live transitions — was IPA "s" (it de-aspirates
+                              * the outgoing stop's handover release: the full
+                              * aspiration survives only into a vowel, and only when
+                              * this history is clear). Exists only within continuous
+                              * play: cleared at every lifecycle break (ch_phoneme_start,
+                              * a tap's expiry in ch_phoneme_tick, a dead-tap handover,
+                              * ch_phoneme_stop) and by ch_phoneme_init's memset reset;
+                              * ch_phoneme_retarget (a body morph) leaves it alone so
+                              * a continuous morph keeps the context. */
     ch_real trill_next;      /* the next trill burst's start */
     const ch_phon_tab_t *tab;/* the tables it started from (the engine's current body mix) */
     const ch_phon_t *def;    /* borrowed from the tables (they outlive the state) */
@@ -113,27 +126,43 @@ typedef struct {
 
 void ch_phoneme_init(ch_phoneme_state_t *st);
 /* Open `sym` at score clock `now`: gestures into c's score, tagged so a later stop
- * releases exactly them. 0, or -1 unknown symbol (state untouched). */
+ * releases exactly them. A fresh start clears the continuous-play history (any open
+ * phoneme first closes with its full release behaviour, as ch_phoneme_stop does).
+ * 0, or -1 unknown symbol (state untouched). */
 int ch_phoneme_start(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab,
                      const char *sym, ch_real now);
 /* Hand the sounding phoneme over to `sym` at score clock `now` (chimera_transition):
  * the open tag's gestures release at `now` — ch_score_release, as ch_phoneme_stop
- * does, but WITHOUT the release behaviour (no stop aspiration, no affricate release)
- * and without touching the voice gate — then a fresh tag installs `sym`'s rows,
- * gestures and hold_end exactly as ch_phoneme_start would, so the new phoneme's own
- * stop/release and hold behaviour follow. The audio state (pressures, glottis phase,
- * gate, pitch glide, articulator x/v) is not touched. With nothing open it is
- * exactly ch_phoneme_start. 0, or -1 unknown symbol (state untouched). */
+ * does — and the OUTGOING stop/affricate's release behaviour plays at `now` under the
+ * OLD tag before the install, at every live handover (into an open-airflow phoneme or
+ * into another closure alike; an upstream adaptation — the weak consonant-boundary
+ * burst of FM-1's live path and the planner's always-scheduled affricate release): a
+ * voiceless stop aspirates fully only when `sym` is a vowel and the previous-was-s
+ * history is clear (see previous_was_s in ch_phoneme_state_t: the history is the
+ * OUTGOING phoneme's own predecessor, so s→k→vowel de-aspirates the k), otherwise it
+ * takes the
+ * short unaspirated release; a voiced stop uses its short release and an affricate
+ * its fricative release, exactly as on stop. The voice gate is never touched. Then a
+ * fresh tag installs `sym`'s rows, gestures and hold_end exactly as ch_phoneme_start
+ * would, so the new phoneme's own stop/release and hold behaviour follow; the history
+ * is re-derived from the outgoing phoneme. The audio state (pressures, glottis phase,
+ * gate, pitch glide, articulator x/v) is not touched. With nothing open it is exactly
+ * ch_phoneme_start (history cleared); a finished tap still marked active hands over
+ * the same way, with no release behaviour and the history cleared — a lifecycle
+ * break, not continuous play. 0, or -1 unknown symbol (state untouched). */
 int ch_phoneme_transition(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab,
                           const char *sym, ch_real now);
-/* Close it: release the tag's gestures at `now` and add the release behaviour. */
+/* Close it: release the tag's gestures at `now` and add the release behaviour (the
+ * full aspiration for a voiceless stop). Clears the continuous-play history. */
 void ch_phoneme_stop(ch_phoneme_state_t *st, ch_control_t *c, ch_real now);
 /* 1 while it sounds (held, or within a tap's span). */
 int ch_phoneme_started(const ch_phoneme_state_t *st, ch_real now);
 /* Once per control step, before ch_control_step: extend the open hold's sustaining
  * gestures in place (same tag) to the new hold end long before it would run out — the
- * diphthong's short first component and the trill's finite bursts are left alone — and
- * keep the trill's bursts scheduled a little ahead of the clock. */
+ * diphthong's short first component and the trill's finite bursts are left alone —
+ * keep the trill's bursts scheduled a little ahead of the clock, and clear an expired
+ * tap's continuous-play history (the sounding chain broke at the expiry; the
+ * dead-tap handover re-clears it as a backstop). */
 void ch_phoneme_tick(ch_phoneme_state_t *st, ch_control_t *c, ch_real now);
 /* A body/mix change: re-point the live phoneme's table rows at the same IPA rows of
  * `tab` — def, a diphthong's both vowel parts, consonants — without touching
