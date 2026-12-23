@@ -1,66 +1,72 @@
-# Handoff: Online phoneme sequencing and lifecycle-safe context
+# Handoff: MIDI, pronunciation catalogs, UI, and recording gaps
 
-Written 2026-12-23, immediately before the principal-requested local commit.
+Written 2026-12-23, at the principal's explicit request. This handoff does not create a commit.
 
 ## Repository state
 
-- Base HEAD while writing: `a8934fe14f0fdd7505084390352e218a02250098`.
-- The engine sequencing changes, the design page, this handoff, and the archived previous
-  handoff are uncommitted while writing and are intended for one local, path-scoped commit.
-- Pre-existing staged changes to `.gitmodules` and `vendor/chimera-vocal-synth` are unrelated
-  user work. They are deliberately excluded from that commit and must remain staged.
+- HEAD while writing: `b22e82fb4eadcab05d153affd9bd445b6f5d43fa`.
+- All implementation and documentation changes described below are **uncommitted**. No commit was
+  created for this handoff.
+- Pre-existing staged changes to `.gitmodules` and `vendor/chimera-vocal-synth` are unrelated user
+  work. They must remain staged and excluded from any agent-created commit.
 - Previous snapshot:
-  [`archive/2026-12-23-134732Z-before-phoneme-sequencing.md`](archive/2026-12-23-134732Z-before-phoneme-sequencing.md).
-- Component architecture: [`../audio-unit.md`](../audio-unit.md). Standalone architecture:
-  [`../desktop-poc.md`](../desktop-poc.md). Tool admission:
-  [`../tool-ledger.md`](../tool-ledger.md). Attribution: [`../../NOTICE.md`](../../NOTICE.md)
-  and the folder notices it indexes.
+  [`archive/2026-12-23-184335Z-before-midi-ui-handoff.md`](archive/2026-12-23-184335Z-before-midi-ui-handoff.md).
+- Canonical architecture and protocol references: [`../audio-unit.md`](../audio-unit.md),
+  [`../desktop-poc.md`](../desktop-poc.md), and
+  [`../pronunciation-protocol.md`](../pronunciation-protocol.md). Tool admission:
+  [`../tool-ledger.md`](../tool-ledger.md).
 
 ## Implemented state
 
-- Online stop/affricate boundary articulation is implemented entirely in the engine. The
-  design, upstream evidence, lifecycle rules, and explicit non-goals are canonical in
-  [`../phoneme-sequencing.md`](../phoneme-sequencing.md).
-- The only sequence context is one bit recording whether the current phoneme's immediate
-  predecessor in a live chain was `/s/`. Fresh starts, stops, resets, and tap discontinuities
-  clear it; continuous body morphs preserve it. The engine does not infer transport jumps or
-  wall-clock discontinuities.
-- No plugin source, public API, parameter, manifest, build recipe, or dependency changed.
-  `engine/src/chimera.c` and `engine/include/chimera.h` changed comments/contracts only.
-- Runtime changes are in `engine/src/ch_phoneme.c` and its internal state in
-  `engine/src/ch_phoneme.h`. Imported-source attribution is updated in `engine/NOTICE.md`.
-- Reproduction and regression coverage is the `phoneme_sequencing` scenario in
-  `engine/tests/test_engine.c`; the pre-existing scenarios and Swift sources were not edited.
+- The engine and Swift catalogs contain all 99 simple/component and composite phonemes. Every AU
+  index maps losslessly to a canonical IPA-number ID; unnumbered diphthongs use -1...-5, `ɝ` -6,
+  and affricates -101...-109. AU labels are `IPA (X-SAMPA)`; the shared UI uses X-SAMPA without a
+  new font and offers IPA and ARPAbet dictionaries above manner categories.
+- NRPN uses CC6 for the dictionary and CC38 for its 7-bit value. IPA dictionary 73 carries canonical
+  indices 0...98; ARPAbet dictionary 76 retains the original one-letter mapping. CC6 persists across
+  repeated CC38, RPN Null only deselects, and the signed-14-bit experiment is removed.
+- The standalone has an opt-in virtual-MIDI destination with process-unique names, MIDI note/CC/NRPN
+  input, per-channel state, and explicit preview/MIDI ownership arbitration. It currently has no
+  corresponding MIDI-output source.
+- The AU dictionary parameter/state is removed, saved state is version 2, and
+  `kAudioUnitProperty_SupportsMPE` explicitly returns read-only zero so Logic Pro does not replace
+  pronunciation labels with its MIDI Mono Mode menu.
+- Final UI layout: left column is head, X/Y pad, pitch, then pronunciation/speak; the right column
+  places tabs/sliders first, deliberate space, then VIRTUAL MIDI. In the AU the MIDI controls are
+  hidden. Popup-overlap input masks and actual-state MIDI toggling are implemented.
 
 ## Verification snapshot
 
-- `just test`: **15/15 scenarios, 1186/1186 checks, 4.75 s wall time**. The new
-  `phoneme_sequencing` scenario passed **130/130 checks in 2.63 s**. Every scenario remained
-  below the runner's 20 s timeout.
-- `just build`: passed.
-- `just test-swift`: **222/222 tests passed**. The output contains the pre-existing Swift
-  test-code and OpenGL deprecation warnings; no plugin source was changed.
-- `git diff --check`: passed.
-- Changed-document validation: 21 local links across four Markdown files passed, and the
-  archive fidelity check confirmed that only the archive note and link depth changed. A
-  broader agent-docs/skills scan found one pre-existing broken link to
-  `.agents/skills/generic-third-party-code.md`; it exists at the base HEAD and is outside
-  this commit's scope.
-- Independent upstream and final-diff reviews found no remaining functional regression. Their
-  wording, tap-expiry, and test-coverage findings were addressed before the final runs.
-- A parallel engine/Swift run took 5.62 s because it overlapped the Swift build; the reported
-  4.75 s result is the final uncontended engine run.
-- No interactive listening or DAW transport test was performed.
+- `just build` and `just au` passed, including 41/41 packager self-checks and ad-hoc signature
+  verification.
+- `just test`: **17/17 scenarios, 3882/3882 checks**, 4.78 s wall time. `catalog99` has 1489 checks
+  and `play99` has 1207 checks; all scenarios remain below the 20 s ceiling.
+- `just test-virtual-midi`: **11/11 scenarios, 203/203 checks**, 0.01 s wall time.
+- `just test-swift`: **221/221 tests passed**.
+- `just test-component-host`: **87/87 checks passed**, including both dictionary paths.
+- `just test-bridge`: **7/7 scenarios, 248/248 checks**.
+- `just au-verify`: bundle structure and ad-hoc signature passed.
+- `git diff --check` and local documentation-link checks passed.
+- These checks do not exercise Logic Pro's interactive recording/automation UI; the two bugs below
+  remain present.
 
-## Remaining issues and boundaries
+## Outstanding bugs confirmed by the principal
 
-- This is causal online sequencing, not the complete future-dependent CHIMERA planner. Exact
-  inter-vowel timing, Klatt durations, cluster fitting, deeper pre-placement, and whole-
-  syllable diphthong scheduling remain outside its scope.
-- A fresh `chimera_start` is the explicit discontinuity boundary. No plugin-side transport
-  relocation detector was added, and repeated identical plugin selections retain their
-  existing idempotent behavior.
-- The physics remains the generated 44.1 kHz topology with deterministic host-rate resampling;
-  native variadic-rate topology support is still future work.
-- AU packaging remains a local-development configuration. No installation, system registration,
-  installed `auval` run, notarization, or distribution work was done.
+1. **Standalone parameter automation cannot be recorded by Logic Pro.** Touch automation works for
+   AU parameters, but the standalone virtual device produces no corresponding updates. This is an
+   implementation oversight, not intended behavior: the standalone currently has no MIDI-output
+   source and no defined parameter-automation output mapping. A fix needs an explicit output path
+   and mapping; arbitrary CC assignments must not be invented silently.
+2. **Preview notes are not recorded in either host, including microtonal pitch.** Clicking the
+   pronunciation/speak button only drives the engine's preview. The AU emits pronunciation NRPN but
+   does not emit preview note-on/off, and the standalone has no output endpoint at all. Preview
+   recording needs note-on/off output with correct cancellation/cleanup and pitch bend representing
+   the exact microtonal frequency. These fixes are **not implemented** in this handoff.
+
+## Boundaries
+
+- No interactive listening, DAW recording test, component installation, system registration, or
+  installed `auval` run was performed.
+- The human-maintained root `README.md` was not edited. Its original ARPAbet exchange remains valid;
+  the added IPA dictionary is documented in [`../pronunciation-protocol.md`](../pronunciation-protocol.md).
+- No `x-smart` agent was used for the latest work, and no subagent was used for this handoff.

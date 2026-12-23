@@ -11,7 +11,14 @@
 //!     thread;
 //!   - one CHIMERA engine instance, driven from this thread only, handed to
 //!     the shared UI through the MCUIHost wrappers below — the same routing
-//!     every host uses, so the UI never calls the engine directly.
+//!     every host uses, so the UI never calls the engine directly;
+//!   - the standalone-only virtual-MIDI destination (gui/src/virtual_midi.*):
+//!     off by default (no CoreMIDI client/destination exists until toggled),
+//!     toggled from the shared UI's in-window control with the actual status
+//!     published back to that control, and drained on this thread — the
+//!     CoreMIDI callback only enqueues complete messages into bounded
+//!     preallocated storage and never touches the engine, allocation or
+//!     UI/audio.
 //!
 //! Licenses of the parts bound here: raylib (zlib, vendor/raylib), raygui
 //! (zlib, vendor/raygui), the CHIMERA engine (MIT, engine/). This file is
@@ -20,6 +27,7 @@
 const std = @import("std");
 const c = @import("c");
 const ui = @import("ui.zig");
+const vm = @import("virtual_midi.zig");
 
 comptime {
     // Keep the exported C API (gui/src/api.zig, the ChimeraUI.h surface)
@@ -42,7 +50,12 @@ const AudioState = struct {
 /// Queued mono float AudioStream refills from this (GUI) thread: render when
 /// the UI says the voice is sounding, never inside a raylib audio callback,
 /// and feed silence once the release tail has decayed.
-fn refillAudio(app: *ui.App, engine: *c.Chimera, audio: *AudioState) void {
+fn refillAudio(
+    app: *ui.App,
+    engine: *c.Chimera,
+    audio: *AudioState,
+    midi: *vm.VirtualMidi,
+) void {
     if (!audio.ok) return;
     var guard: u32 = 0;
     while (c.IsAudioStreamProcessed(audio.stream) and guard < ui.max_refills_per_frame) : (guard += 1) {
@@ -53,9 +66,12 @@ fn refillAudio(app: *ui.App, engine: *c.Chimera, audio: *AudioState) void {
                 // CHIMERA_ERR_NONFINITE: the engine zeroed the buffer and
                 // documents chimera_reset as the recovery. This thread owns
                 // the engine, so it resets it here; the shared UI then
-                // re-mirrors its parameters through the host wrappers.
+                // re-mirrors its parameters through the host wrappers, and
+                // the MIDI keys/ownership die with the voice so neither a
+                // resume nor a stale mouse release acts on the dead sound.
                 @memset(buf, 0);
                 c.chimera_reset(engine);
+                midi.engineReset();
                 ui.recoverAfterNonfinite(app);
             }
         } else {
@@ -71,33 +87,32 @@ fn refillAudio(app: *ui.App, engine: *c.Chimera, audio: *AudioState) void {
 /// instance (the plugin host instead wraps its render-thread engine and
 /// emits NRPNs). The shared UI calls exactly these, never the engine.
 ///
-/// select_phoneme no longer starts anything (the engine already holds the
-/// phoneme through start_preview); it only records the pick in
-/// HostState.selected — the mirror get_phoneme returns — exactly like the
-/// plugin host records its mirror on enqueue. The plugin host emits the
-/// pronunciation NRPN instead.
-/// The context every wrapper receives: the engine plus the selected
-/// phoneme's catalog index (the standalone's get_phoneme mirror).
+/// select_phoneme records the pick in HostState.selected — the mirror
+/// get_phoneme returns — exactly like the plugin host records its mirror on
+/// enqueue. A sounding standalone voice (MIDI or mouse preview) transitions
+/// to the pick; a silent one only arms it. The plugin host also emits the
+/// pronunciation NRPN.
+/// The context every wrapper receives: the engine, the selected phoneme's
+/// catalog index (the standalone's get_phoneme mirror), and the virtual-MIDI
+/// arbitration state the preview wrappers route through.
 const HostState = struct {
     engine: *c.Chimera,
-    selected: c_int, // engine ARPAbet catalog index (0-based)
+    selected: c_int, // canonical engine catalog index (0..98; chimera_phoneme_*)
+    vm: *vm.VirtualMidi,
 };
 
 fn ctxState(context: ?*anyopaque) ?*HostState {
     return @ptrCast(@alignCast(context));
 }
 
-/// "AA" — the default phoneme — as an engine catalog index (0 if absent);
-/// mirrors the shared UI's own "find AA" default.
+/// "AA" — the default phoneme — as a canonical catalog index (0 if the
+/// engine does not resolve it); mirrors the shared UI's own "find AA"
+/// default. The canonical catalog keeps the existing ARPAbet entries at
+/// indices 0..38 and appends the IPA-only entries, so base ARPAbet symbols
+/// resolve through the same chimera_phoneme_index the IPA symbols use.
 fn defaultPhonemeIndex() c_int {
-    const count: usize = @intCast(c.chimera_arpabet_count());
-    for (0..count) |i| {
-        const sym_ptr = c.chimera_arpabet_symbol(@intCast(i));
-        if (sym_ptr == null) continue;
-        const sym = std.mem.span(@as([*:0]const u8, @ptrCast(sym_ptr)));
-        if (std.mem.eql(u8, sym, "AA")) return @intCast(i);
-    }
-    return 0;
+    const idx = c.chimera_phoneme_index("AA");
+    return if (idx < 0) 0 else idx;
 }
 
 fn ctxEngine(context: ?*anyopaque) ?*c.Chimera {
@@ -122,25 +137,31 @@ fn hostGetPitch(context: ?*anyopaque) callconv(.c) f32 {
 }
 
 fn hostSetPitch(context: ?*anyopaque, hz: f32) callconv(.c) void {
-    _ = c.chimera_set_pitch(ctxEngine(context), hz);
+    // Manual UI pitch through the arbitration: a MIDI-owned note keeps its
+    // note+bend pitch (the drag is stashed and applied when the preview next
+    // takes the engine); under preview ownership or silence it applies
+    // directly, as before.
+    const st = ctxState(context) orelse return;
+    st.vm.previewPitchChange(st.engine, hz);
 }
 
 fn hostSelectPhoneme(context: ?*anyopaque, symbol: [*c]const u8) callconv(.c) void {
-    // Record the pick in the mirror (see the wrapper docs above): find the
-    // symbol's engine catalog index. The catalog is unique and stable, so
-    // the first match is the entry.
+    // Record the pick in the mirror (see the wrapper docs above): the
+    // symbol's canonical catalog index. The shared UI now supplies the
+    // canonical IPA; the engine's lookup accepts base ARPAbet here too, so
+    // both spellings resolve during the protocol transition. Unknown symbols
+    // are ignored — the mirror keeps the previous pick.
     const st = ctxState(context) orelse return;
     if (symbol == null) return;
-    const text = std.mem.sliceTo(symbol, 0);
-    const count: usize = @intCast(c.chimera_arpabet_count());
-    for (0..count) |i| {
-        const sym_ptr = c.chimera_arpabet_symbol(@intCast(i));
-        if (sym_ptr == null) continue;
-        const sym = std.mem.span(@as([*:0]const u8, @ptrCast(sym_ptr)));
-        if (std.mem.eql(u8, sym, text)) {
-            st.selected = @intCast(i);
-            break;
-        }
+    const idx = c.chimera_phoneme_index(symbol);
+    if (idx < 0) return;
+    if (idx == st.selected) return; // unchanged pick: never re-articulates (AU parity)
+    st.selected = idx;
+    // AU selection semantics: while a voice is sounding (a MIDI note or the
+    // mouse preview), the pick co-articulates into it — never a retrigger;
+    // silent, it only arms the next start.
+    if (c.chimera_is_started(st.engine) != 0) {
+        vm.transitionToSelected(st.engine, idx);
     }
 }
 
@@ -152,14 +173,22 @@ fn hostGetPhoneme(context: ?*anyopaque) callconv(.c) c_int {
 }
 
 fn hostStartPreview(context: ?*anyopaque, symbol: [*c]const u8, hz: f32) callconv(.c) c_int {
-    // The pitch is already synchronized through hostSetPitch; sounding the
-    // phoneme at the passed Hz would be a no-op write.
-    _ = hz;
-    return c.chimera_start(ctxEngine(context), symbol);
+    // The mouse preview takes the engine through the AU's arbitration: at its
+    // preview pitch (a manual pitch dragged while MIDI owned the voice is
+    // honored here), with the MIDI key stack preserved for the release to
+    // resume. 0 = CHIMERA_OK (the hold is held only when this succeeds).
+    const st = ctxState(context) orelse return -1;
+    if (symbol == null) return -1;
+    return st.vm.previewStart(st.engine, symbol, hz);
 }
 
 fn hostStopPreview(context: ?*anyopaque) callconv(.c) void {
-    c.chimera_stop(ctxEngine(context));
+    // The mouse release through the same arbitration: only a preview that
+    // still owns the voice acts — resuming the top held/sustained MIDI key
+    // (bent pitch, current selection) or stopping when no key remains. A
+    // stale release after a MIDI take-over or a panic is a no-op.
+    const st = ctxState(context) orelse return;
+    st.vm.previewStop(st.engine, st.selected);
 }
 
 fn hostIsStarted(context: ?*anyopaque) callconv(.c) c_int {
@@ -227,12 +256,25 @@ pub fn main() !void {
             initial[@intCast(c.CHIMERA_PARAM_AGE)],
         );
 
+        // The standalone virtual-MIDI destination: off by default (nothing
+        // CoreMIDI exists until the UI's in-window toggle requests it),
+        // unique per process, and drained on this thread every frame. Its
+        // pronunciation NRPNs and notes mutate the SAME engine + HostState
+        // mirror the UI uses, so a DAW can select phonemes and play this
+        // window like an instrument. Declared before HostState, which holds
+        // the arbitration pointer.
+        var virtual_midi: vm.VirtualMidi = .{};
+        virtual_midi.init();
+        defer virtual_midi.deinit(); // dispose the endpoint on exit
+
         // Hand the engine to the shared UI through the host callbacks. The
         // context is the HostState above the wrappers: engine + the selected
-        // phoneme mirror (get_phoneme), which starts at the default "AA".
+        // phoneme mirror (get_phoneme), which starts at the default "AA",
+        // plus the arbitration state the preview wrappers route through.
         var host_state = HostState{
             .engine = engine,
             .selected = defaultPhonemeIndex(),
+            .vm = &virtual_midi,
         };
         const host = c.MCUIHost{
             .context = @ptrCast(&host_state),
@@ -253,15 +295,32 @@ pub fn main() !void {
         if (app == null) failed = true; // catalog contract violation (already printed)
 
         if (app) |a| {
-            // The UI's audio status line follows this thread's stream.
+            // The UI's audio status line follows this thread's stream, and
+            // the virtual-MIDI control starts at its real state (off).
             ui.setAudioStatus(a, audio.ok);
+            ui.setVirtualMidiStatus(a, true, virtual_midi.enabled, virtual_midi.statusText());
 
             while (!c.WindowShouldClose()) {
                 const dt = c.GetFrameTime();
+                // The shared UI's in-window toggle: consume the request, then
+                // act on it (enable failure is tracked for the status line).
+                if (ui.takeVirtualMidiToggle(a)) virtual_midi.toggle(engine);
+                // Incoming virtual-MIDI next: the shim's queue drains into
+                // the engine on this thread (the CoreMIDI callback itself
+                // never touches the engine).
+                virtual_midi.frame(engine, &host_state.selected);
+                // Publish the ACTUAL current status — no optimistic mismatch.
+                ui.setVirtualMidiStatus(a, true, virtual_midi.enabled, virtual_midi.statusText());
+                // The shared UI sync mirrors the new state for the frame,
+                // then audio refills.
                 ui.frame(a, dt);
-                refillAudio(a, engine, &audio);
+                refillAudio(a, engine, &audio, &virtual_midi);
             }
 
+            // The engine goes away next: drop MIDI keys and ownership so the
+            // close-time ui.cancel (stopHold -> hostStopPreview) cannot
+            // resume a key into a dying engine.
+            virtual_midi.engineReset();
             // Stop on window close (update() covers release and focus loss).
             ui.cancel(a);
             ui.destroy(a);

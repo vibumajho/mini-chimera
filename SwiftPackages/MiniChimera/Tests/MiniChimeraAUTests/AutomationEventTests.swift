@@ -593,14 +593,14 @@ final class AutomationEventTests: XCTestCase {
         let witness = AudioUnitParameterID(CHIMERA_PARAM_GENDER.rawValue)
         let (box, listener) = try makeListener(parameters: [pronunciation, witness])
         let recorder = listener.recorder
-        guard let sh = Pronunciation(twoLetter: "SH") else {
-            return XCTFail("SH is a catalog symbol")
+        guard let sh = Pronunciation(ipa: "ʃ") else {
+            return XCTFail("ʃ is a catalog symbol")
         }
 
         // One selection is one editing gesture: begin, the exact value
         // event (the catalog index), end — in that order, for the
         // pronunciation parameter alone.
-        box.component.uiSelectPhoneme("SH")
+        box.component.uiSelectPhoneme("ʃ")
         XCTAssertTrue(pumpMainRunloop(until: { recorder.snapshot.count == 3 }),
                       "begin, value and end arrive")
         let first = recorder.events(parameterID: pronunciation)
@@ -615,7 +615,7 @@ final class AutomationEventTests: XCTestCase {
 
         // Re-selecting the same phoneme is another accepted selection:
         // another one-shot triple, same shape.
-        box.component.uiSelectPhoneme("SH")
+        box.component.uiSelectPhoneme("ʃ")
         XCTAssertTrue(pumpMainRunloop(until: { recorder.snapshot.count == 6 }))
         let second = recorder.events(parameterID: pronunciation).suffix(3)
         XCTAssertEqual(second.count, 3)
@@ -648,8 +648,8 @@ final class AutomationEventTests: XCTestCase {
     /// message stream, not the call count.
     func testUiSelectPhonemeStillEmitsThePronunciationNrpnAtRender() throws {
         let box = try AutomationInstanceBox()
-        guard let sh = Pronunciation(twoLetter: "SH") else {
-            return XCTFail("SH is a catalog symbol")
+        guard let sh = Pronunciation(ipa: "ʃ") else {
+            return XCTFail("ʃ is a catalog symbol")
         }
 
         // The host declares MIDI 1.0 before installing the output
@@ -683,7 +683,7 @@ final class AutomationEventTests: XCTestCase {
 
         XCTAssertEqual(AudioUnitInitialize(box.instance), noErr)
 
-        box.component.uiSelectPhoneme("SH")
+        box.component.uiSelectPhoneme("ʃ")
 
         let buffers = AutomationRenderBox(frameCapacity: 256)
         var timestamp = AudioTimeStamp()

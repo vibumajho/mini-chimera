@@ -73,21 +73,22 @@ public protocol MiniChimeraViewModel: AnyObject {
     /// `MCUIHost.set_pitch`.
     func uiSetPitch(_ hz: Float)
 
-    /// The engine ARPAbet catalog index (0 ..< chimera_arpabet_count()) of
-    /// the currently selected phoneme: the conformer's mirror of what
-    /// uiSelectPhoneme delivered and of incoming pronunciation NRPNs. The
-    /// per-frame sync adopts it into the view without emitting
-    /// uiSelectPhoneme; out-of-range values are ignored by the UI. Mirrors
-    /// `MCUIHost.get_phoneme`.
+    /// The engine phoneme catalog index (0 ..< chimera_phoneme_count(),
+    /// raw `Pronunciation` index) of the currently selected phoneme: the
+    /// conformer's mirror of what uiSelectPhoneme delivered and of
+    /// incoming pronunciation NRPNs. The per-frame sync adopts it into
+    /// the view without emitting uiSelectPhoneme; out-of-range values
+    /// are ignored by the UI. Mirrors `MCUIHost.get_phoneme`.
     func uiGetPhoneme() -> Int32
 
-    /// A phoneme was selected in the UI: `symbol` is a two-letter ARPAbet
-    /// symbol from the engine catalog. The conformer emits the pronunciation
-    /// NRPN (the standalone host no-ops) and updates its uiGetPhoneme mirror
+    /// A phoneme was selected in the UI: `symbol` is the phoneme's
+    /// canonical IPA (e.g. "tʃ", "ɝ", "aʊ"), NUL-terminated UTF-8 from
+    /// the C host callback. The conformer emits the pronunciation NRPN
+    /// (the standalone host no-ops) and updates its uiGetPhoneme mirror
     /// optimistically on enqueue. Mirrors `MCUIHost.select_phoneme`.
     func uiSelectPhoneme(_ symbol: String)
 
-    /// Begin sounding the phoneme `symbol` (two-letter ARPAbet) at `hz`.
+    /// Begin sounding the phoneme `symbol` (canonical IPA) at `hz`.
     /// Returns 0 when accepted (the UI then shows the hold as active),
     /// non-zero on rejection (chimera_start semantics). Mirrors
     /// `MCUIHost.start_preview`.

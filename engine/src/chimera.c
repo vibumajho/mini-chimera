@@ -382,7 +382,8 @@ int chimera_is_started(const Chimera *c)
 /* -------------------------------------------------------------------- catalog --- */
 
 /* the resolver's own ARPAbet table (ch_phoneme.c), read-only: no allocation, no IO,
- * no instance; stable order; NULL out of range */
+ * no instance; stable order; NULL out of range. Compatibility view: these are exactly
+ * the canonical catalog's first 39 rows (validated by the catalog scenario). */
 uint32_t chimera_arpabet_count(void)
 {
     return ch_phoneme_arpa_count();
@@ -391,6 +392,260 @@ uint32_t chimera_arpabet_count(void)
 const char *chimera_arpabet_symbol(uint32_t index)
 {
     return ch_phoneme_arpa_symbol(index);
+}
+
+/* The canonical catalog: every simple form the calibrated tables hold (71 consonant
+ * rows + 22 vowel rows) and every composite the resolver expands (5 diphthongs +
+ * "ɚ"), 99 entries in the stable order chimera.h documents — the shared mapping of
+ * the standalone/AU selectors and the pronunciation NRPN dictionaries. The first 39
+ * rows are the resolver's ARPAbet table order (their ARPAbet spellings and IPAs
+ * match ch_phoneme_arpa_* and the resolver's own mapping, proven by the tests), and
+ * they carry the ORIGINAL case-sensitive one-letter ARPAbet byte (the historical
+ * table — the ARPABET dictionary's NRPN payload; the IPA dictionary's payload is
+ * the canonical index itself, so no other mapping exists). The IPA-only rows
+ * 39..98 carry -1 there.
+ *
+ * The id column is a SEPARATE mapping from the wire values above: each row's
+ * canonical phoneme ID (chimera_phoneme_id), a stable nonzero identity unique
+ * across the catalog — positive IDs are the entries' IPA numbers, the unnumbered
+ * composites carry logical negatives (diphthongs aɪ aʊ ɔɪ eɪ oʊ -1..-5, ɝ -6,
+ * affricates ts dz tʃ dʒ tɕ dʑ tʂ dʐ pf -101..-109). It is AU/internal canonical
+ * identity only: never a protocol value, never a NRPN payload — the dictionary
+ * selectors (73/76), the IPA dictionary's canonical-index payload and the ARPABET
+ * dictionary's one-letter byte are exactly as before and stay untouched by it.
+ * The tests transcribe the id column independently and pin uniqueness, nonzero
+ * and the exact reverse mapping.
+ *
+ * Static literals only: the accessors are read-only with no allocation, IO or
+ * instance, and every string is stable for the process lifetime. The engine tests
+ * derive the entry set from the actual male tables (ch_phoneme_tab(0)) plus
+ * ch_phoneme.c's expansion set, so a supported form cannot be silently omitted. */
+typedef struct {
+    const char *ipa;     /* canonical UTF-8 symbol, exactly what the resolver accepts */
+    const char *xsampa;  /* ASCII X-SAMPA (raylib-default-font display form) */
+    const char *arpabet; /* base ARPAbet spelling, or NULL for an IPA-only form */
+    int32_t arpabet_value; /* the original one-letter ARPAbet byte, or -1 (IPA-only) */
+    int32_t id;          /* canonical phoneme ID: nonzero, unique; NOT a wire value */
+} ch_catalog_t;
+
+static const ch_catalog_t CH_CATALOG[] = {
+    /* 0..14: the ARPAbet vowels (the simple rows, then the composite diphthongs) */
+    {"\xc9\x91", "A", "AA", 'a', 305},      /* ɑ */
+    {"\xc3\xa6", "{", "AE", '@', 325},      /* æ */
+    {"\xca\x8c", "V", "AH", 'A', 314},      /* ʌ */
+    {"\xc9\x94", "O", "AO", 'c', 306},      /* ɔ */
+    {"a\xca\x8a", "aU", "AW", 'W', -2},     /* aʊ */
+    {"a\xc9\xaa", "aI", "AY", 'Y', -1},     /* aɪ */
+    {"\xc9\x9b", "E", "EH", 'E', 303},      /* ɛ */
+    {"\xc9\x9d", "3`", "ER", 'R', -6},      /* ɝ */
+    {"e\xc9\xaa", "eI", "EY", 'e', -4},     /* eɪ */
+    {"\xc9\xaa", "I", "IH", 'I', 319},      /* ɪ */
+    {"i", "i", "IY", 'i', 301},
+    {"o\xca\x8a", "oU", "OW", 'o', -5},     /* oʊ */
+    {"\xc9\x94\xc9\xaa", "OI", "OY", 'O', -3}, /* ɔɪ */
+    {"\xca\x8a", "U", "UH", 'U', 321},      /* ʊ */
+    {"u", "u", "UW", 'u', 308},
+    /* 15..38: the ARPAbet consonants */
+    {"b", "b", "B", 'b', 102},
+    {"t\xca\x83", "tS", "CH", 'C', -103},   /* tʃ */
+    {"d", "d", "D", 'd', 104},
+    {"\xc3\xb0", "D", "DH", 'D', 131},      /* ð */
+    {"f", "f", "F", 'f', 128},
+    {"g", "g", "G", 'g', 110},
+    {"h", "h", "HH", 'h', 146},
+    {"d\xca\x92", "dZ", "JH", 'J', -104},   /* dʒ */
+    {"k", "k", "K", 'k', 109},
+    {"l", "l", "L", 'l', 155},
+    {"m", "m", "M", 'm', 114},
+    {"n", "n", "N", 'n', 116},
+    {"\xc5\x8b", "N", "NG", 'G', 119},      /* ŋ */
+    {"p", "p", "P", 'p', 101},
+    {"\xc9\xb9", "r\\", "R", 'r', 151},     /* ɹ */
+    {"s", "s", "S", 's', 132},
+    {"\xca\x83", "S", "SH", 'S', 134},      /* ʃ */
+    {"t", "t", "T", 't', 103},
+    {"\xce\xb8", "T", "TH", 'T', 130},      /* θ */
+    {"v", "v", "V", 'v', 129},
+    {"w", "w", "W", 'w', 170},
+    {"j", "j", "Y", 'y', 153},
+    {"z", "z", "Z", 'z', 133},
+    {"\xca\x92", "Z", "ZH", 'Z', 135},      /* ʒ */
+    /* 39..45: IPA-only stops */
+    {"\xca\x88", "t`", NULL, -1, 105},     /* ʈ */
+    {"\xc9\x96", "d`", NULL, -1, 106},     /* ɖ */
+    {"c", "c", NULL, -1, 107},
+    {"\xc9\x9f", "J\\", NULL, -1, 108},    /* ɟ */
+    {"q", "q", NULL, -1, 111},
+    {"\xc9\xa2", "G\\", NULL, -1, 112},     /* ɢ */
+    {"\xca\x94", "?", NULL, -1, 113},      /* ʔ */
+    /* 46..49: IPA-only nasals */
+    {"\xc9\xb1", "F", NULL, -1, 115},      /* ɱ */
+    {"\xc9\xb3", "n`", NULL, -1, 117},     /* ɳ */
+    {"\xc9\xb2", "J", NULL, -1, 118},      /* ɲ */
+    {"\xc9\xb4", "N\\", NULL, -1, 120},    /* ɴ */
+    /* 50..64: IPA-only fricatives */
+    {"\xc9\xb8", "p\\", NULL, -1, 126},    /* ɸ */
+    {"\xce\xb2", "B", NULL, -1, 127},      /* β */
+    {"\xca\x82", "s`", NULL, -1, 136},     /* ʂ */
+    {"\xca\x90", "z`", NULL, -1, 137},     /* ʐ */
+    {"\xc3\xa7", "C", NULL, -1, 138},      /* ç */
+    {"\xca\x9d", "j\\", NULL, -1, 139},    /* ʝ */
+    {"x", "x", NULL, -1, 140},
+    {"\xc9\xa3", "G", NULL, -1, 141},      /* ɣ */
+    {"\xcf\x87", "X", NULL, -1, 142},      /* χ */
+    {"\xca\x81", "R", NULL, -1, 143},      /* ʁ */
+    {"\xc4\xa7", "X\\", NULL, -1, 144},    /* ħ */
+    {"\xca\x95", "?\\", NULL, -1, 145},    /* ʕ */
+    {"\xc9\xa6", "h\\", NULL, -1, 147},    /* ɦ */
+    {"\xc9\xac", "K", NULL, -1, 148},      /* ɬ */
+    {"\xc9\xae", "K\\", NULL, -1, 149},    /* ɮ */
+    /* 65..73: IPA-only affricates */
+    {"ts", "ts", NULL, -1, -101},
+    {"dz", "dz", NULL, -1, -102},
+    {"\xc9\x95", "s\\", NULL, -1, 182},    /* ɕ */
+    {"\xca\x91", "z\\", NULL, -1, 183},    /* ʑ */
+    {"t\xc9\x95", "ts\\", NULL, -1, -105}, /* tɕ */
+    {"d\xca\x91", "dz\\", NULL, -1, -106}, /* dʑ */
+    {"t\xca\x82", "ts`", NULL, -1, -107},  /* tʂ */
+    {"d\xca\x90", "dz`", NULL, -1, -108},  /* dʐ */
+    {"pf", "pf", NULL, -1, -109},
+    /* 74..77: IPA-only approximants */
+    {"\xca\x8b", "P", NULL, -1, 150},     /* ʋ */
+    {"\xc9\xbb", "r\\`", NULL, -1, 152},   /* ɻ */
+    {"\xc9\xa5", "H", NULL, -1, 171},      /* ɥ */
+    {"\xc9\xb0", "M\\", NULL, -1, 154},    /* ɰ */
+    /* 78..80: IPA-only laterals */
+    {"\xc9\xab", "5", NULL, -1, 209},     /* ɫ */
+    {"\xc9\xad", "l`", NULL, -1, 156},     /* ɭ */
+    {"\xca\x8e", "L", NULL, -1, 157},      /* ʎ */
+    /* 81..85: IPA-only taps and trills */
+    {"\xc9\xbe", "4", NULL, -1, 124},      /* ɾ */
+    {"\xc9\xbd", "r`", NULL, -1, 125},     /* ɽ */
+    {"r", "r", NULL, -1, 122},
+    {"\xca\x80", "R\\", NULL, -1, 123},    /* ʀ */
+    {"\xca\x99", "B\\", NULL, -1, 121},    /* ʙ */
+    /* 86..97: IPA-only simple vowels */
+    {"a", "a", NULL, -1, 304},
+    {"e", "e", NULL, -1, 302},
+    {"o", "o", NULL, -1, 307},
+    {"y", "y", NULL, -1, 309},
+    {"\xc3\xb8", "2", NULL, -1, 310},      /* ø */
+    {"\xc5\x93", "9", NULL, -1, 311},      /* œ */
+    {"\xc9\x90", "6", NULL, -1, 324},      /* ɐ */
+    {"\xc9\x92", "Q", NULL, -1, 313},      /* ɒ */
+    {"\xc9\x99", "@", NULL, -1, 322},      /* ə */
+    {"\xc9\xa4", "7", NULL, -1, 315},      /* ɤ */
+    {"\xc9\xa8", "1", NULL, -1, 317},      /* ɨ */
+    {"\xc9\xaf", "M", NULL, -1, 316},      /* ɯ */
+    /* 98: the r-coloured schwa composite ("ɚ" expands onto "ɝ") */
+    {"\xc9\x9a", "@`", NULL, -1, 327},     /* ɚ */
+};
+#define CH_CATALOG_N ((uint32_t)(sizeof CH_CATALOG / sizeof CH_CATALOG[0]))
+
+/* the IPA-column lookup of chimera_phoneme_index (NULL never appears in the column) */
+static int32_t catalog_index_of_ipa(const char *ipa)
+{
+    uint32_t i;
+    for (i = 0; i < CH_CATALOG_N; i++)
+        if (strcmp(CH_CATALOG[i].ipa, ipa) == 0)
+            return (int32_t)i;
+    return -1;
+}
+
+uint32_t chimera_phoneme_count(void)
+{
+    return CH_CATALOG_N;
+}
+
+const char *chimera_phoneme_ipa(uint32_t index)
+{
+    return index < CH_CATALOG_N ? CH_CATALOG[index].ipa : NULL;
+}
+
+const char *chimera_phoneme_arpabet(uint32_t index)
+{
+    return index < CH_CATALOG_N ? CH_CATALOG[index].arpabet : NULL;
+}
+
+const char *chimera_phoneme_xsampa(uint32_t index)
+{
+    return index < CH_CATALOG_N ? CH_CATALOG[index].xsampa : NULL;
+}
+
+int32_t chimera_phoneme_index(const char *ipa_or_base_arpabet)
+{
+    char work[16];
+    const char *p = ipa_or_base_arpabet;
+    size_t n;
+    int stress = -1;
+    uint32_t i;
+    if (!p)
+        return -1;
+    n = strlen(p);
+    if (n == 0 || n >= sizeof work)
+        return -1;
+    memcpy(work, p, n);
+    work[n] = '\0';
+    /* an ARPAbet stress digit narrows to base spellings, exactly as the resolver
+     * does (a digit on anything else is unknown text) */
+    if (n >= 2 && work[n - 1] >= '0' && work[n - 1] <= '2') {
+        stress = work[n - 1] - '0';
+        work[n - 1] = '\0';
+    }
+    /* base ARPAbet first (uppercase ASCII, never colliding with an IPA symbol) */
+    for (i = 0; i < CH_CATALOG_N; i++)
+        if (CH_CATALOG[i].arpabet && strcmp(CH_CATALOG[i].arpabet, work) == 0)
+            break;
+    if (i < CH_CATALOG_N) {
+        /* the resolver's stressed remaps: "AH0" is schwa, "ER0" the r-coloured schwa;
+         * any other stress is the base entry (a digit never labels a catalog row) */
+        if (stress == 0) {
+            if (strcmp(work, "AH") == 0)
+                return catalog_index_of_ipa("\xc9\x99");   /* ə */
+            if (strcmp(work, "ER") == 0)
+                return catalog_index_of_ipa("\xc9\x9a");  /* ɚ */
+        }
+        return (int32_t)i;
+    }
+    if (stress >= 0)
+        return -1;   /* a stress digit on something that is not ARPAbet */
+    return catalog_index_of_ipa(work);
+}
+
+int32_t chimera_phoneme_arpabet_value(uint32_t index)
+{
+    /* -1 both for an IPA-only entry and for an out-of-range index (the one-letter
+     * bytes are all 7-bit ASCII, so -1 can never collide with a live value) */
+    return index < CH_CATALOG_N ? CH_CATALOG[index].arpabet_value : -1;
+}
+
+int32_t chimera_phoneme_index_for_arpabet_value(uint32_t value)
+{
+    uint32_t i;
+    if (value > 0x7f)
+        return -1;   /* the one-letter table is 7-bit; anything above is unknown */
+    for (i = 0; i < CH_CATALOG_N; i++)
+        if (CH_CATALOG[i].arpabet_value == (int32_t)value)
+            return (int32_t)i;
+    return -1;
+}
+
+int32_t chimera_phoneme_id(uint32_t index)
+{
+    /* 0 only for an out-of-range index: every valid row's canonical ID is nonzero
+     * (pinned by the tests, like the rest of the id column) */
+    return index < CH_CATALOG_N ? CH_CATALOG[index].id : 0;
+}
+
+int32_t chimera_phoneme_index_for_id(int32_t id)
+{
+    uint32_t i;
+    if (id == 0)
+        return -1;   /* 0 is the "invalid" ID; no row carries it */
+    for (i = 0; i < CH_CATALOG_N; i++)
+        if (CH_CATALOG[i].id == id)
+            return (int32_t)i;
+    return -1;
 }
 
 /* -------------------------------------------------------- phoneme metadata --- */

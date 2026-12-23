@@ -15,8 +15,9 @@ public enum MiniChimeraSavedStateError: Error, Equatable, Sendable {
     case missingKey(String)
     /// A top-level value has the wrong type.
     case wrongType(key: String)
-    /// `version` is not 1 (version 1 is the only version; future versions are
-    /// rejected until this type learns them).
+    /// `version` is not 2 (version 2 is the only version; version 1 —
+    /// the pre-catalog state — and any future version are rejected
+    /// without compatibility work).
     case unsupportedVersion(Int)
     /// A required parameter value is absent from "parameters".
     case missingParameter(AudioUnitParameterID)
@@ -28,89 +29,64 @@ public enum MiniChimeraSavedStateError: Error, Equatable, Sendable {
     case parameterOutOfRange(AudioUnitParameterID)
     /// "pronunciation" is not a plain number (booleans are rejected).
     case pronunciationWrongType
-    /// "pronunciation" is not an integer in `0...38`; the associated value
-    /// reports the number's truncated integer form.
+    /// "pronunciation" is not an integer in `0...98`; the associated
+    /// value reports the number's truncated integer form — saturated
+    /// (NSNumber.intValue) for values beyond the integer range and for
+    /// non-finite values, never a trapping conversion.
     case pronunciationOutOfRange(Int)
-    /// "dictionary" is not a plain number (booleans are rejected).
-    case dictionaryWrongType
-    /// "dictionary" is not an integer in `0...127`; the associated value
-    /// reports the number's truncated integer form (NaN and infinities
-    /// included).
-    case dictionaryOutOfRange(Int)
-    /// "dictionary" is a whole number in `0...127` but not a supported
-    /// dictionary: only the ARPABET dictionary (76) exists, and any other
-    /// dictionary ID is rejected, never treated as ARPABET.
-    case dictionaryUnsupported(Int)
 }
 
-/// The component's saved state (format version 1).
+/// The component's saved state (format version 2).
 ///
 /// `values` holds the complete float values for all 29 engine parameters
 /// plus master gain, keyed by stable address (30 entries; pronunciation
-/// and dictionary are not part of it). `pronunciation` is the selected
-/// ARPAbet phoneme as a ChimeraCore `Pronunciation` (raw catalog index
-/// `0...38`). `dictionary` is the selected pronunciation dictionary byte;
-/// only the ARPABET dictionary (76) is supported. Nothing else persists —
-/// no held notes or pedals, no preview state, no resampler phase. Values
-/// are always within their definitions' ranges: every initializer and the
-/// default factory guarantee it.
+/// is not part of it). `pronunciation` is the selected phoneme as a
+/// ChimeraCore `Pronunciation` (raw catalog index `0...98`). Nothing
+/// else persists — no held notes or pedals, no preview state, no
+/// resampler phase. Values are always within their definitions' ranges:
+/// every initializer and the default factory guarantee it.
 ///
 /// The canonical `NSDictionary` form (plist-ready, see
 /// `dictionaryRepresentation()`) is:
 ///
-///   "version"       -> NSNumber(1)
+///   "version"       -> NSNumber(2)
 ///   "parameters"    -> NSDictionary, string decimal address -> NSNumber
 ///   "pronunciation" -> NSNumber(raw catalog index)
-///   "dictionary"    -> NSNumber(dictionary byte)
 ///
 /// Loading validates everything before any value is applied: wrong types
 /// (booleans never pass as numbers), non-finite values, missing values,
-/// out-of-range values, unsupported dictionaries and unknown future
-/// versions are rejected. The "dictionary" key may be absent in a state
-/// written before the parameter existed: it then defaults to the ARPABET
-/// dictionary (still version 1). Extra keys — at the top level and inside
-/// "parameters" — are tolerated for forward compatibility.
+/// out-of-range values and unknown versions are rejected — version 1
+/// states (the old 39-entry catalog with a separate "dictionary" key)
+/// are refused outright, with no compatibility work. Extra keys — at the
+/// top level and inside "parameters" — are tolerated for forward
+/// compatibility.
 public struct MiniChimeraSavedState: Sendable, Equatable {
     /// The state format version this type reads and writes.
-    public static let version = 1
+    public static let version = 2
 
     /// Canonical top-level keys.
     private static let versionKey = "version"
     private static let parametersKey = "parameters"
     private static let pronunciationKey = "pronunciation"
-    private static let dictionaryKey = "dictionary"
 
-    /// All 30 float parameter values keyed by stable address (the 29 engine
-    /// parameters plus master gain; pronunciation and dictionary live in
-    /// their own fields). Always complete and within range.
+    /// All 30 float parameter values keyed by stable address (the 29
+    /// engine parameters plus master gain; pronunciation lives in its
+    /// own field). Always complete and within range.
     public var values: [UInt32: Float]
 
-    /// The selected pronunciation (raw engine ARPAbet catalog index
-    /// `0...38`).
+    /// The selected pronunciation (raw engine phoneme catalog index
+    /// `0...98`).
     public var pronunciation: Pronunciation
 
-    /// The selected pronunciation dictionary byte. Only the ARPABET
-    /// dictionary (76) is supported; every initializer guarantees it.
-    public var dictionary: UInt8
-
-    /// The dictionary byte a full state always carries while only one
-    /// dictionary exists.
-    public static let supportedDictionary: UInt8 = Pronunciation.arpabetDictionary
-
     /// Build a state from known-good values. The values must be complete
-    /// (every address except the pronunciation and the dictionary), finite
-    /// and within their definitions' ranges — violated programmer
-    /// contracts trap here (use the dictionary initializers for untrusted
-    /// input). The pronunciation is valid by its type; the dictionary must
-    /// be the supported one.
-    public init(values: [UInt32: Float], pronunciation: Pronunciation,
-                dictionary: UInt8 = MiniChimeraSavedState.supportedDictionary) {
-        precondition(dictionary == MiniChimeraSavedState.supportedDictionary,
-                     "only the ARPABET dictionary (76) is supported")
+    /// (every address except the pronunciation), finite and within their
+    /// definitions' ranges — violated programmer contracts trap here
+    /// (use the dictionary initializers for untrusted input). The
+    /// pronunciation is valid by its type.
+    public init(values: [UInt32: Float], pronunciation: Pronunciation) {
         var validated: [UInt32: Float] = [:]
         for definition in MiniChimeraParameterCatalog.definitions
-        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress
-            && definition.id != MiniChimeraParameterCatalog.pronunciationDictionaryAddress {
+        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress {
             guard let value = values[definition.id] else {
                 preconditionFailure("saved state is missing parameter \(definition.id)")
             }
@@ -122,22 +98,19 @@ public struct MiniChimeraSavedState: Sendable, Equatable {
         precondition(values.count == validated.count, "saved state carries an unknown parameter address")
         self.values = validated
         self.pronunciation = pronunciation
-        self.dictionary = dictionary
     }
 
     /// The default state: every parameter at its definition default, the
-    /// pronunciation "AA" (the catalog's pronunciation default, raw 0) and
-    /// the ARPABET dictionary.
+    /// pronunciation row 0 ("ɑ (A)", the catalog's pronunciation
+    /// default, raw 0).
     public init() {
         var defaults: [UInt32: Float] = [:]
         for definition in MiniChimeraParameterCatalog.definitions
-        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress
-            && definition.id != MiniChimeraParameterCatalog.pronunciationDictionaryAddress {
+        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress {
             defaults[definition.id] = definition.defaultValue
         }
         values = defaults
         pronunciation = .aa
-        dictionary = Self.supportedDictionary
     }
 
     /// The canonical plist-ready representation (see the type discussion).
@@ -147,11 +120,10 @@ public struct MiniChimeraSavedState: Sendable, Equatable {
             parametersDictionary[String(address)] = NSNumber(value: value)
         }
 
-        let dictionary = NSMutableDictionary(capacity: 4)
+        let dictionary = NSMutableDictionary(capacity: 3)
         dictionary[Self.versionKey] = NSNumber(value: Self.version)
         dictionary[Self.parametersKey] = parametersDictionary
         dictionary[Self.pronunciationKey] = NSNumber(value: pronunciation.rawValue)
-        dictionary[Self.dictionaryKey] = NSNumber(value: self.dictionary)
         return dictionary
     }
 
@@ -159,7 +131,7 @@ public struct MiniChimeraSavedState: Sendable, Equatable {
     /// applied. See the type discussion for the accepted shape and the
     /// rejected cases; extra keys are tolerated.
     public init(dictionary: [AnyHashable: Any]) throws {
-        // Version: must be exactly 1 (and a plain number, not a boolean).
+        // Version: must be exactly 2 (and a plain number, not a boolean).
         guard let versionValue = dictionary[Self.versionKey] as? NSNumber else {
             if dictionary[Self.versionKey] == nil { throw MiniChimeraSavedStateError.missingKey(Self.versionKey) }
             throw MiniChimeraSavedStateError.wrongType(key: Self.versionKey)
@@ -178,10 +150,9 @@ public struct MiniChimeraSavedState: Sendable, Equatable {
             throw MiniChimeraSavedStateError.wrongType(key: Self.parametersKey)
         }
         var validated: [UInt32: Float] = [:]
-        validated.reserveCapacity(MiniChimeraParameterCatalog.definitions.count - 2)
+        validated.reserveCapacity(MiniChimeraParameterCatalog.definitions.count - 1)
         for definition in MiniChimeraParameterCatalog.definitions
-        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress
-            && definition.id != MiniChimeraParameterCatalog.pronunciationDictionaryAddress {
+        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress {
             let key = String(definition.id)
             guard let raw = parametersDictionary[key] else {
                 throw MiniChimeraSavedStateError.missingParameter(definition.id)
@@ -199,58 +170,31 @@ public struct MiniChimeraSavedState: Sendable, Equatable {
             validated[definition.id] = value
         }
 
-        // Pronunciation: a plain integral number within 0...38.
+        // Pronunciation: a plain integral number within 0...98. The
+        // Double is bounded against the range BEFORE any Int conversion —
+        // a huge integral value (1e300, the greatest finite Double) would
+        // trap a direct Int(_:) conversion; the associated error value
+        // comes from NSNumber.intValue, which saturates instead of
+        // trapping. Non-finite values take the same nontrapping path.
         guard let pronunciationValue = dictionary[Self.pronunciationKey] as? NSNumber else {
             if dictionary[Self.pronunciationKey] == nil { throw MiniChimeraSavedStateError.missingKey(Self.pronunciationKey) }
             throw MiniChimeraSavedStateError.pronunciationWrongType
         }
         if isBooleanNumber(pronunciationValue) { throw MiniChimeraSavedStateError.pronunciationWrongType }
         let rawPronunciation = pronunciationValue.doubleValue
-        guard rawPronunciation.isFinite else {
+        guard rawPronunciation.isFinite,
+              rawPronunciation >= 0,
+              rawPronunciation <= Double(MiniChimeraParameterCatalog.pronunciation.maxValue),
+              rawPronunciation.rounded() == rawPronunciation else {
             throw MiniChimeraSavedStateError.pronunciationOutOfRange(pronunciationValue.intValue)
         }
-        guard rawPronunciation.rounded() == rawPronunciation else {
-            throw MiniChimeraSavedStateError.pronunciationOutOfRange(Int(rawPronunciation))
-        }
         let pronunciationIndex = Int(rawPronunciation)
-        guard pronunciationIndex >= 0,
-            Float(pronunciationIndex) <= MiniChimeraParameterCatalog.pronunciation.maxValue,
-            let pronunciation = Pronunciation(rawValue: UInt8(pronunciationIndex))
-        else {
+        guard let pronunciation = Pronunciation(rawValue: UInt8(pronunciationIndex)) else {
             throw MiniChimeraSavedStateError.pronunciationOutOfRange(pronunciationIndex)
-        }
-
-        // Dictionary: absent in states written before the parameter
-        // existed (it then defaults to the ARPABET dictionary); present,
-        // it must be a plain integral number within 0...127 — and only
-        // the ARPABET dictionary is supported, so any other whole
-        // dictionary ID is rejected, never treated as ARPABET.
-        var dictionaryByte = MiniChimeraSavedState.supportedDictionary
-        if let dictionaryValue = dictionary[Self.dictionaryKey] {
-            guard let number = dictionaryValue as? NSNumber else {
-                throw MiniChimeraSavedStateError.dictionaryWrongType
-            }
-            if isBooleanNumber(number) { throw MiniChimeraSavedStateError.dictionaryWrongType }
-            let rawDictionary = number.doubleValue
-            guard rawDictionary.isFinite else {
-                throw MiniChimeraSavedStateError.dictionaryOutOfRange(number.intValue)
-            }
-            guard rawDictionary.rounded() == rawDictionary else {
-                throw MiniChimeraSavedStateError.dictionaryOutOfRange(Int(rawDictionary))
-            }
-            let dictionaryIndex = Int(rawDictionary)
-            guard dictionaryIndex >= 0, dictionaryIndex <= 127 else {
-                throw MiniChimeraSavedStateError.dictionaryOutOfRange(dictionaryIndex)
-            }
-            guard dictionaryIndex == Int(MiniChimeraSavedState.supportedDictionary) else {
-                throw MiniChimeraSavedStateError.dictionaryUnsupported(dictionaryIndex)
-            }
-            dictionaryByte = MiniChimeraSavedState.supportedDictionary
         }
 
         values = validated
         self.pronunciation = pronunciation
-        self.dictionary = dictionaryByte
     }
 
     /// Failable convenience for the integration entry point (a dictionary

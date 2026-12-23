@@ -20,8 +20,8 @@
  *      kAudioUnitProperty_MIDIOutputEventListCallback (63) with an
  *      AUMIDIEventListBlock, before Initialize — the SDK-documented host
  *      order: HostMIDIProtocol, MIDIOutputEventListCallback, Initialize;
- *   4. send the six pronunciation NRPN CCs selecting the one-letter
- *      ARPAbet byte 'i' (IY) with the ARPABET dictionary (CC6 = 76),
+ *   4. send the six pronunciation NRPN CCs selecting IY through the IPA
+ *      dictionary (CC6 = 73, CC38 = the canonical catalog index 10),
  *      then note-on 69 velocity 100 — through legacy-byte
  *      MusicDeviceMIDIEvent calls, which modern macOS converts into a
  *      MIDIEventList and delivers to the component's 0x0107 entry,
@@ -32,8 +32,8 @@
  *      the MIDI output counters (block calls, packets, words) must stay
  *      0: incoming NRPN is never echoed, and the component hands the
  *      host a list only when a render cycle actually appended packets;
- *   7. ClassInfo round-trip: the dictionary reports pronunciation 10 and
- *      setting it back succeeds;
+ *   7. ClassInfo round-trip: the state reports pronunciation 10 and
+ *      version 2, and setting it back succeeds;
  *   8. uninitialize/reinitialize: the pronunciation state remains and is
  *      restored (documented mirror-restore semantics), rendering works;
  *   9. CocoaUI property reports the MiniChimeraViewFactory class;
@@ -291,13 +291,15 @@ static void check_pronunciation(AudioUnit unit, float expected, const char *phas
 }
 
 /* The six speech-synth-nrpn-poc pronunciation messages (ChimeraCore
- * PronunciationNRPN protocol order) for the one-letter ARPABET byte of IY,
- * followed by note-on 69 velocity 100 on MIDI channel 1. Every event is
- * scheduled at offset 0, so all seven apply in order at the next render.
- * The bytes are legacy MIDI on purpose: modern macOS converts each
- * MusicDeviceMIDIEvent call into a MIDIProtocolID_1_0 MIDIEventList and
- * routes it to the component's kMusicDeviceMIDIEventListSelect (0x0107)
- * entry, which is exactly the path this test must prove. */
+ * PronunciationNRPN protocol order) selecting IY through the IPA
+ * dictionary: CC6 carries the dictionary ID (73), CC38 the canonical
+ * catalog index of IY (10) — followed by note-on 69 velocity 100 on
+ * MIDI channel 1. Every event is scheduled at offset 0, so all seven
+ * apply in order at the next render. The bytes are legacy MIDI on
+ * purpose: modern macOS converts each MusicDeviceMIDIEvent call into a
+ * MIDIProtocolID_1_0 MIDIEventList and routes it to the component's
+ * kMusicDeviceMIDIEventListSelect (0x0107) entry, which is exactly the
+ * path this test must prove. */
 static void send_pronunciation_and_note(MusicDeviceComponent unit)
 {
     static const struct {
@@ -306,8 +308,8 @@ static void send_pronunciation_and_note(MusicDeviceComponent unit)
     } NRPN_IY[] = {
         {99, 0},    /* NRPN MSB: parameter 0/... */
         {98, 0},    /* NRPN LSB: ...0 — the pronunciation selection */
-        {6, 76},    /* data entry MSB: ARPABET dictionary 76 */
-        {38, 'i'},  /* data entry LSB: one-letter ARPABET 'i' = IY */
+        {6, 73},    /* data entry MSB: the IPA dictionary */
+        {38, 10},   /* data entry LSB: IY's canonical catalog index */
         {101, 127}, /* RPN MSB null */
         {100, 127}, /* RPN LSB null: transaction end */
     };
@@ -490,6 +492,30 @@ int main(int argc, char **argv)
     CHECK(g_midiOut.packets == 0);
     CHECK(g_midiOut.words == 0);
 
+    /* ARPABET-dictionary interoperability: the original dictionary (76)
+     * carries IY's original case-sensitive one-letter byte 'i' (105).
+     * A fresh selection under it selects the same phoneme — the
+     * decoder supports both dictionaries on one parameter. */
+    {
+        static const struct {
+            UInt32 controller;
+            UInt32 value;
+        } NRPN_IY_ARPABET[] = {
+            {99, 0},
+            {98, 0},
+            {6, 76},
+            {38, 105},
+        };
+        size_t i;
+        for (i = 0; i < sizeof NRPN_IY_ARPABET / sizeof NRPN_IY_ARPABET[0]; i++) {
+            CHECK_OS(MusicDeviceMIDIEvent(unit, 0xB0, NRPN_IY_ARPABET[i].controller,
+                                          NRPN_IY_ARPABET[i].value, 0),
+                     "MusicDeviceMIDIEvent (ARPABET dictionary NRPN CC)");
+        }
+    }
+    check_pronunciation(unit, 10.0f, "IY selected through the ARPABET dictionary");
+    CHECK(g_midiOut.calls == 0);
+
     /* ---- phase 6: ClassInfo round-trip ---- */
     size = (UInt32)sizeof classInfoPtr;
     CHECK_OS(AudioUnitGetProperty(unit, kAudioUnitProperty_ClassInfo,
@@ -500,7 +526,7 @@ int main(int argc, char **argv)
     stateNumber = (CFNumberRef)CFDictionaryGetValue(classInfo, CFSTR("version"));
     CHECK(stateNumber != NULL && CFGetTypeID(stateNumber) == CFNumberGetTypeID());
     value = -1;
-    CHECK(CFNumberGetValue(stateNumber, kCFNumberIntType, &value) && value == 1);
+    CHECK(CFNumberGetValue(stateNumber, kCFNumberIntType, &value) && value == 2);
     stateNumber = (CFNumberRef)CFDictionaryGetValue(classInfo, CFSTR("pronunciation"));
     CHECK(stateNumber != NULL && CFGetTypeID(stateNumber) == CFNumberGetTypeID());
     value = -1;

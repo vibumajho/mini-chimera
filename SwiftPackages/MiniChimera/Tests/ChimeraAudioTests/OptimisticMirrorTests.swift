@@ -152,9 +152,10 @@ final class OptimisticMirrorTests: XCTestCase {
         XCTAssertFalse(engine.enqueueBodyMix(gender: .nan, age: 0.5))
         XCTAssertFalse(engine.enqueueBodyMix(gender: 0.5, age: .infinity))
 
-        // The pronunciation address accepts the exact raw index only.
+        // The pronunciation address accepts the exact raw catalog index
+        // only (0...98; the out-of-range and fractional values below).
         XCTAssertFalse(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
-                                                   value: 39, offsetSampleFrame: 0))
+                                                   value: 99, offsetSampleFrame: 0))
         XCTAssertFalse(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
                                                    value: -1, offsetSampleFrame: 0))
         XCTAssertFalse(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
@@ -188,6 +189,21 @@ final class OptimisticMirrorTests: XCTestCase {
         XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.masterGain,
                                                    value: -5, offsetSampleFrame: 0))
         XCTAssertEqual(engine.mirroredSlot(ChimeraAudioMirrorSlot.gain), 0)
+    }
+
+    /// The pronunciation address accepts every exact raw catalog index
+    /// 0...98 — the whole expanded catalog schedules and mirrors.
+    func testPronunciationAddressAcceptsTheFullCatalogRange() {
+        let engine = ChimeraRenderEngine()
+        for phoneme in Pronunciation.allCases {
+            let value = AUValue(phoneme.rawValue)
+            XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
+                                                       value: value, offsetSampleFrame: 0),
+                          "row \(phoneme.rawValue) (\(phoneme.ipa)) must schedule")
+            XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(phoneme.rawValue),
+                           "row \(phoneme.rawValue) mirrors its accepted target")
+        }
+        XCTAssertEqual(engine.droppedCommandCount, 0)
     }
 
     func testOptimisticSelectionBumpPreservesTheStartedBit() {

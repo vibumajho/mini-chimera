@@ -44,46 +44,32 @@ public enum ChimeraAudioAddress {
     /// `ChimeraParameter` raw indices.
     public static let parameterCount: AUParameterAddress = 29
 
-    /// Pronunciation selection: the raw `Pronunciation` index `0...38`.
+    /// Pronunciation selection: the raw `Pronunciation` index `0...98`.
     public static let pronunciation: AUParameterAddress = 0x8000
 
     /// Master output gain, `0...2`, default `1`.
     public static let masterGain: AUParameterAddress = 0x8001
-
-    /// Pronunciation dictionary selection: the exact dictionary byte the
-    /// pronunciation NRPN exchange carries in CC6. Only the ARPABET
-    /// dictionary (`Pronunciation.arpabetDictionary`, 76) is supported;
-    /// every other value — fractional, non-finite, or a whole number — is
-    /// refused and never treated as ARPABET.
-    public static let pronunciationDictionary: AUParameterAddress = 0x8002
 
     /// Master gain bounds and default.
     public static let masterGainMinimum: Float = 0
     public static let masterGainMaximum: Float = 2
     public static let masterGainDefault: Float = 1
 
-    /// Pronunciation dictionary bounds and default: the parameter reads
-    /// and writes whole `0...127` values, and only the ARPABET dictionary
-    /// is accepted.
-    public static let pronunciationDictionaryMinimum: Float = 0
-    public static let pronunciationDictionaryMaximum: Float = 127
-    public static let pronunciationDictionaryDefault: Float = Float(Pronunciation.arpabetDictionary)
-
-    /// Number of selectable base ARPABET phonemes (`Pronunciation` cases).
-    public static let pronunciationCount: Int = 39
+    /// Number of selectable phonemes (`Pronunciation` cases, the raw
+    /// catalog indices `0...98`).
+    public static let pronunciationCount: Int = 99
 }
 
 // MARK: - Mirror slots
 
 /// Fixed float-slot addresses of the ChimeraBridge mirror.
 ///
-/// Slots `0...28` mirror the engine parameters by `ChimeraParameter` index,
-/// slot 29 the master gain, slot 30 the actual current pitch (published by
-/// the render thread from `chimera_get_pitch`; see
-/// `ChimeraAudioMirrorSlot.pitch`), slot 31 the selected pronunciation
-/// dictionary (see `ChimeraAudioAddress.pronunciationDictionary`). The
-/// selected phoneme and its generation are published through the mirror's
-/// separate phoneme/generation words (see `ChimeraAudioSelectionSnapshot`).
+/// Slots `0...28` mirror the engine parameters by `ChimeraParameter`
+/// index, slot 29 the master gain, slot 30 the actual current pitch
+/// (published by the render thread from `chimera_get_pitch`; see
+/// `ChimeraAudioMirrorSlot.pitch`). The selected phoneme and its
+/// generation are published through the mirror's separate
+/// phoneme/generation words (see `ChimeraAudioSelectionSnapshot`).
 public enum ChimeraAudioMirrorSlot {
     /// Engine parameters occupy slots `0..<parameterCount` by index.
     public static let parameterCount: UInt32 = 29
@@ -100,14 +86,8 @@ public enum ChimeraAudioMirrorSlot {
     /// target while a voice sounds.
     public static let pitch: UInt32 = 30
 
-    /// The selected pronunciation dictionary (`0...127`; only the ARPABET
-    /// dictionary is accepted). Producers mirror the accepted value the
-    /// moment they validate it, so the slot reads the target before any
-    /// render.
-    public static let dictionary: UInt32 = 31
-
     /// Total float slot count of the mirror.
-    public static let count: UInt32 = 32
+    public static let count: UInt32 = 31
 }
 
 // MARK: - Selection snapshot
@@ -124,7 +104,7 @@ public struct ChimeraAudioSelectionSnapshot: Equatable, Sendable {
     /// Bit 31 of the mirror generation word: the engine is sounding.
     public static let isStartedBit: UInt32 = 0x8000_0000
 
-    /// The raw `Pronunciation` index (`0...38`).
+    /// The raw `Pronunciation` index (`0...98`).
     public let phonemeIndex: UInt32
 
     /// The full generation word: bit 31 `isStarted`, low bits the selection
@@ -166,11 +146,11 @@ public enum ChimeraAudioCommandKind: UInt32, Sendable {
 
     /// `address` = raw `Pronunciation` index. `auxiliary` bit 0 = emit the
     /// pronunciation NRPN (the UI's explicit send), bits `8...15` = the MIDI
-    /// channel `0...15` to emit on, bits `16...23` = the selected
-    /// pronunciation dictionary byte the emission carries in CC6 (only the
-    /// ARPABET dictionary is ever accepted, so producers stamp the mirror's
-    /// value). A no-op when the selection is unchanged; the emission
-    /// happens once, at the current block timestamp. A changed selection
+    /// channel `0...15` to emit on. A no-op when the selection is
+    /// unchanged; the emission happens once, at the current block
+    /// timestamp, and carries the phoneme's value in the IPA dictionary
+    /// (CC6 = 73, CC38 = the raw catalog index / `ipaValue`, not the
+    /// canonical `id`). A changed selection
     /// while a voice sounds transitions the sounding phoneme in place
     /// (`chimera_transition` at the event's sample offset: pitch,
     /// amplitude, note identity, preview state and the audio's continuity

@@ -67,8 +67,7 @@ public struct ChimeraAudioScheduledEvent: Equatable, Sendable {
     public var offsetSampleFrame: AUAudioFrameCount = 0
 
     /// Parameter and ramp events: the AU parameter address (engine
-    /// parameter index `0...28`, pronunciation, pronunciation dictionary,
-    /// or master gain).
+    /// parameter index `0...28`, pronunciation, or master gain).
     public var address: AUParameterAddress = 0
 
     /// Parameter events: the new value. Ramp events: the end value.
@@ -457,14 +456,10 @@ extension ChimeraRenderEngine {
     /// the render later applies the same value without re-mirroring.
     /// Engine parameter addresses `0...28` clamp to their static ranges;
     /// the pronunciation address accepts an exact raw `Pronunciation`
-    /// index `0...38` and mirrors the selection (a consistent generation
-    /// bump preserving the started bit); the dictionary address accepts
-    /// the exact ARPABET dictionary value only (see
-    /// `ChimeraAudioAddress.pronunciationDictionary`) and mirrors it; the
-    /// master gain address clamps to `0...2`. Non-finite values, a
-    /// non-exact pronunciation index, a dictionary value other than the
-    /// exact ARPABET one, and unknown addresses are refused without
-    /// queueing.
+    /// index `0...98` and mirrors the selection (a consistent generation
+    /// bump preserving the started bit); the master gain address clamps
+    /// to `0...2`. Non-finite values, a non-exact pronunciation index
+    /// and unknown addresses are refused without queueing.
     @discardableResult
     public func scheduleParameterEvent(address: AUParameterAddress, value: AUValue,
                                        offsetSampleFrame: AUAudioFrameCount) -> Bool {
@@ -484,19 +479,6 @@ extension ChimeraRenderEngine {
             optimisticallySelect(phoneme)
             return pushScheduled(ChimeraAudioScheduledEvent(parameterAddress: address,
                                                             value: value,
-                                                            offsetSampleFrame: offsetSampleFrame))
-        }
-        if address == ChimeraAudioAddress.pronunciationDictionary {
-            // The exact ARPABET dictionary value only: any other whole
-            // number, anything fractional and anything non-finite is a
-            // refusal with no state change and no queued event — a
-            // dictionary is never treated as ARPABET data.
-            guard value.isFinite, value.rounded(.towardZero) == value,
-                  value == ChimeraAudioAddress.pronunciationDictionaryDefault else { return false }
-            mirrorStore(ChimeraAudioMirrorSlot.dictionary,
-                        ChimeraAudioAddress.pronunciationDictionaryDefault)
-            return pushScheduled(ChimeraAudioScheduledEvent(parameterAddress: address,
-                                                            value: ChimeraAudioAddress.pronunciationDictionaryDefault,
                                                             offsetSampleFrame: offsetSampleFrame))
         }
         if address == ChimeraAudioAddress.masterGain {
@@ -536,10 +518,8 @@ extension ChimeraRenderEngine {
     /// engine-parameter ends (and starts) clamp to their static ranges —
     /// the whole ramp then stays inside the range — the master gain
     /// clamps to `0...2`, and the pronunciation address accepts an exact
-    /// raw `Pronunciation` index `0...38` as its end value, applied at
-    /// the ramp's end. The dictionary address supports no ramps (a
-    /// dictionary is a selection, not a modulation target) and is
-    /// refused. Non-finite values, a non-exact pronunciation end
+    /// raw `Pronunciation` index `0...98` as its end value, applied at
+    /// the ramp's end. Non-finite values, a non-exact pronunciation end
     /// index and unknown addresses are refused without queueing.
     @discardableResult
     public func scheduleRampEvent(address: AUParameterAddress,

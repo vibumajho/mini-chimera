@@ -10,14 +10,14 @@
  * engine instance directly: every instance-scoped access flows through the
  * host callbacks below, so the plugin's render-thread-owned engine is driven
  * only by its host. Only the engine's instance-free catalog and metadata
- * functions (chimera_arpabet_*, chimera_phoneme_*, chimera_parameter_
+ * functions (chimera_phoneme_*, chimera_parameter_
  * name/unit/range) are called directly by the UI and must be linkable from
  * the embedding process.
  *
  * Linking (the static archive keeps these undefined for the host to
  * resolve):
- *   - the engine static library (the eight instance-free functions above,
- *     and nothing else — no chimera_* instance symbol is referenced);
+ *   - the engine static library (the instance-free functions above, and
+ *     nothing else — no chimera_* instance symbol is referenced);
  *   - CoreFoundation (the backend's GL proc loader; Swift links it
  *     transitively);
  *   - libSystem (libc; the standalone Zig build provides everything else).
@@ -100,24 +100,24 @@ typedef struct MCUIHost {
     /* Set the fundamental frequency in Hz (finite, > 0). */
     void (*set_pitch)(void *context, float hz);
 
-    /* A phoneme was selected in the UI (a two-letter ARPAbet symbol from
-     * the engine catalog, NUL-terminated). The standalone app no-ops; the
-     * plugin host emits the pronunciation NRPN. */
+    /* A phoneme was selected in the UI (the phoneme's canonical IPA, e.g.
+     * "tʃ", "ɝ", "aʊ" — NUL-terminated UTF-8). The standalone app
+     * no-ops; the plugin host emits the pronunciation NRPN. */
     void (*select_phoneme)(void *context, const char *symbol);
 
-    /* The engine ARPAbet catalog index (0..chimera_arpabet_count()-1) of
+    /* The engine phoneme catalog index (0..chimera_phoneme_count()-1) of
      * the currently selected phoneme: the host's mirror of what
      * select_phoneme delivered and of incoming pronunciation NRPNs. The
      * per-frame sync (see below) adopts it into the view — updating the
-     * phoneme display, selector index, filter highlight and category label
+     * phoneme display, catalog index, filter highlight and category label
      * — WITHOUT emitting select_phoneme. Out-of-range values are ignored.
      * The standalone mirrors the UI's own picks; the plugin mirrors its
      * render-thread state. */
     int (*get_phoneme)(void *context);
 
-    /* Begin sounding the phoneme (two-letter ARPAbet symbol,
-     * NUL-terminated) at hz. Returns 0 when accepted (the UI then shows the
-     * hold as active), non-zero on rejection (chimera_start semantics). */
+    /* Begin sounding the phoneme (canonical IPA, NUL-terminated UTF-8) at
+     * hz. Returns 0 when accepted (the UI then shows the hold as active),
+     * non-zero on rejection (chimera_start semantics). */
     int (*start_preview)(void *context, const char *symbol, float hz);
 
     /* Stop the current phoneme (adds the release behaviour). */
@@ -170,7 +170,7 @@ typedef struct MCUI MCUI; /* opaque (Zig-side: gui/src/ui.zig App) */
 
 /* Create a UI view over the host's engine. Copies the host struct,
  * validates that every callback is non-NULL, reads the current parameters,
- * pitch and selected phoneme through the host, loads the engine's ARPAbet
+ * pitch and selected phoneme through the host, loads the engine's phoneme
  * catalog metadata and builds the initial head. Returns NULL on failure
  * (missing callback, allocation, or a violated catalog contract). */
 MCUI *mcui_create(const MCUIHost *host);
@@ -184,19 +184,20 @@ MCUI *mcui_create(const MCUIHost *host);
  *   - every parameter is refreshed from get_parameter;
  *   - the pitch display and note label are refreshed from get_pitch (the
  *     note-list selection itself is popup browsing state and never moves);
- *   - the selected phoneme, its selector index, its category label and the
- *     selector filter's highlight are refreshed from get_phoneme, without
- *     emitting select_phoneme.
+ *   - the selected phoneme, its canonical catalog index, its category label
+ *     and the selector filter's highlight are refreshed from get_phoneme,
+ *     without emitting select_phoneme.
  *
  * Values owned by a live UI gesture are exempt, so a drag or an open editor
  * is never fought: a parameter currently being text-edited or value-dragged
  * is skipped, gender/age are skipped during an XY-pad capture, the pitch
  * display is skipped while the Hz editor or a pitch drag is active, and the
- * phoneme popup's filtered panes are untouched while that popup is open
- * (the filter's highlight catches up on the first frame the popup is
- * closed again). The green hold button is a pure mouse gesture: the sync
- * never starts or stops a preview, and incoming is_started does not turn
- * the hold on.
+ * phoneme popup's dictionary strip and filtered panes are untouched while
+ * that popup is open (the filter's highlight catches up on the first frame
+ * the popup is closed again — the open scroll/browse state is never reset by
+ * an incoming host change). The green hold button is a pure mouse gesture:
+ * the sync never starts or stops a preview, and incoming is_started does
+ * not turn the hold on.
  *
  * Queued commands: hosts update their mirrors OPTIMISTICALLY ON ENQUEUE.
  * When a set_parameter / set_body_mix / set_pitch / select_phoneme /

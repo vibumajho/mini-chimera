@@ -12,7 +12,7 @@ import MiniChimeraAU
 /// Coverage for the MiniChimeraAU parameter catalog and saved-state
 /// validation (the test target must declare MiniChimeraAU, ChimeraEngine and
 /// ChimeraCore as dependencies: engine truth comes from ChimeraEngine and
-/// the ARPAbet mirror from ChimeraCore).
+/// the phoneme catalog mirror from ChimeraCore).
 final class MiniChimeraStateTests: XCTestCase {
 
     // MARK: - Parameter catalog
@@ -21,32 +21,28 @@ final class MiniChimeraStateTests: XCTestCase {
     func testDefinitionCountOrderAndAddresses() {
         XCTAssertEqual(MiniChimeraParameterCatalog.engineDefinitions.count, Int(CHIMERA_PARAM_COUNT.rawValue))
         XCTAssertEqual(MiniChimeraParameterCatalog.engineParameterCount, 29)
-        XCTAssertEqual(MiniChimeraParameterCatalog.definitions.count, MiniChimeraParameterCatalog.engineParameterCount + 3)
-        XCTAssertEqual(MiniChimeraParameterCatalog.definitions.count, 32)
+        XCTAssertEqual(MiniChimeraParameterCatalog.definitions.count, MiniChimeraParameterCatalog.engineParameterCount + 2)
+        XCTAssertEqual(MiniChimeraParameterCatalog.definitions.count, 31)
         for (index, definition) in MiniChimeraParameterCatalog.engineDefinitions.enumerated() {
             XCTAssertEqual(definition.id, AudioUnitParameterID(index))
             XCTAssertEqual(MiniChimeraParameterCatalog.engineIndex(for: definition.id), index)
         }
         XCTAssertEqual(MiniChimeraParameterCatalog.pronunciationAddress, 0x8000)
         XCTAssertEqual(MiniChimeraParameterCatalog.masterGainAddress, 0x8001)
-        XCTAssertEqual(MiniChimeraParameterCatalog.pronunciationDictionaryAddress, 0x8002)
         XCTAssertEqual(MiniChimeraParameterCatalog.definitions[MiniChimeraParameterCatalog.engineParameterCount].id,
             MiniChimeraParameterCatalog.pronunciationAddress)
-        XCTAssertEqual(MiniChimeraParameterCatalog.definitions[MiniChimeraParameterCatalog.engineParameterCount + 1].id,
-            MiniChimeraParameterCatalog.masterGainAddress)
         XCTAssertEqual(MiniChimeraParameterCatalog.definitions.last?.id,
-            MiniChimeraParameterCatalog.pronunciationDictionaryAddress)
+            MiniChimeraParameterCatalog.masterGainAddress)
         XCTAssertEqual(MiniChimeraParameterCatalog.definition(id: 0)?.name,
             MiniChimeraParameterCatalog.engineDefinitions[0].name)
         XCTAssertEqual(MiniChimeraParameterCatalog.definition(id: MiniChimeraParameterCatalog.pronunciationAddress)?.name,
             "Pronunciation")
         XCTAssertEqual(MiniChimeraParameterCatalog.definition(id: MiniChimeraParameterCatalog.masterGainAddress)?.name,
             "Master Gain")
-        XCTAssertEqual(MiniChimeraParameterCatalog.definition(id: MiniChimeraParameterCatalog.pronunciationDictionaryAddress)?.name,
-            "Pronunciation Dictionary")
         XCTAssertNil(MiniChimeraParameterCatalog.engineIndex(for: MiniChimeraParameterCatalog.pronunciationAddress))
         XCTAssertNil(MiniChimeraParameterCatalog.engineIndex(for: MiniChimeraParameterCatalog.masterGainAddress))
-        XCTAssertNil(MiniChimeraParameterCatalog.engineIndex(for: MiniChimeraParameterCatalog.pronunciationDictionaryAddress))
+        XCTAssertNil(MiniChimeraParameterCatalog.definition(id: 0x8002),
+                     "the old pronunciation dictionary address is gone, not a parameter")
         XCTAssertNil(MiniChimeraParameterCatalog.definition(id: 0x8003))
     }
 
@@ -72,7 +68,7 @@ final class MiniChimeraStateTests: XCTestCase {
     /// Unit mapping: gender/age dimensionless (`.generic`, the principal's
     /// call — `AudioUnitParameterUnit` has no Normalized member); "s" and
     /// "Hz" seconds/hertz; other engine units custom with the engine's own
-    /// spelling; gain linear; pronunciation and dictionary indexed.
+    /// spelling; gain linear; pronunciation indexed.
     func testUnitMapping() {
         XCTAssertEqual(MiniChimeraParameterCatalog.definition(id: 0)!.unit, .generic)
         XCTAssertEqual(MiniChimeraParameterCatalog.definition(id: 1)!.unit, .generic)
@@ -86,42 +82,38 @@ final class MiniChimeraStateTests: XCTestCase {
         XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.unit, .indexed)
         XCTAssertEqual(MiniChimeraParameterCatalog.masterGain.unit, .linearGain)
         XCTAssertNil(MiniChimeraParameterCatalog.masterGain.unitName)
-        XCTAssertEqual(MiniChimeraParameterCatalog.pronunciationDictionary.unit, .indexed)
-        XCTAssertNil(MiniChimeraParameterCatalog.pronunciationDictionary.unitName)
     }
 
-    /// Pronunciation: 39 labels in catalog order, matching both the
-    /// ChimeraCore mirror and the engine catalog; default "AA" (raw 0).
-    func testPronunciationLabels() {
+    /// Pronunciation: 99 labels in catalog order — each canonical IPA
+    /// followed by its ASCII X-SAMPA in parentheses — matching both the
+    /// ChimeraCore mirror and the engine catalog; default row 0 (ɑ).
+    func testPronunciationLabels() throws {
         let labels = MiniChimeraParameterCatalog.pronunciation.valueStrings
-        XCTAssertEqual(labels?.count, 39)
-        XCTAssertEqual(labels, Pronunciation.allCases.map(\.twoLetter))
-        XCTAssertEqual(labels?.first, "AA")
-        XCTAssertEqual(labels?.last, "ZH")
-        let count = Int(chimera_arpabet_count())
+        XCTAssertEqual(labels?.count, 99)
+        XCTAssertEqual(labels, Pronunciation.allCases.map(\.valueLabel))
+        XCTAssertEqual(labels?.first, "ɑ (A)")
+        XCTAssertEqual(labels?[7], "ɝ (3`)")
+        XCTAssertEqual(labels?[16], "tʃ (tS)")
+        XCTAssertEqual(labels?.last, "ɚ (@`)")
+        let count = Int(chimera_phoneme_count())
         XCTAssertEqual(labels?.count, count)
         for index in 0..<count {
-            XCTAssertEqual(labels?[index], String(cString: chimera_arpabet_symbol(UInt32(index))))
+            let ipa = String(cString: try XCTUnwrap(chimera_phoneme_ipa(UInt32(index))))
+            let xSampa = String(cString: try XCTUnwrap(chimera_phoneme_xsampa(UInt32(index))))
+            XCTAssertEqual(labels?[index], "\(ipa) (\(xSampa))", "label at index \(index)")
         }
         XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.minValue, 0)
-        XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.maxValue, 38)
+        XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.maxValue, 98)
         XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.defaultValue, Float(Pronunciation.aa.rawValue))
     }
 
-    /// The pronunciation dictionary parameter: name, range `0...127`,
-    /// default the ARPABET dictionary (76), no value strings (only the
-    /// pronunciation parameter carries strings, unchanged).
-    func testPronunciationDictionaryDefinition() {
-        let definition = MiniChimeraParameterCatalog.pronunciationDictionary
-        XCTAssertEqual(definition.id, 0x8002)
-        XCTAssertEqual(definition.name, "Pronunciation Dictionary")
-        XCTAssertEqual(definition.minValue, 0)
-        XCTAssertEqual(definition.maxValue, 127)
-        XCTAssertEqual(definition.defaultValue, 76)
-        XCTAssertEqual(definition.defaultValue, Float(Pronunciation.arpabetDictionary))
-        XCTAssertNil(definition.valueStrings,
-                     "only the pronunciation parameter carries value strings")
-        XCTAssertEqual(MiniChimeraParameterCatalog.defaultValues[definition.id], 76)
+    /// The removed pronunciation dictionary address (0x8002) is not a
+    /// parameter anywhere: no definition, no clamp, no default.
+    func testRemovedDictionaryAddressIsUnknown() {
+        XCTAssertNil(MiniChimeraParameterCatalog.definition(id: 0x8002))
+        XCTAssertNil(MiniChimeraParameterCatalog.clamp(0x8002, 7.5))
+        XCTAssertNil(MiniChimeraParameterCatalog.defaultValues[0x8002])
+        XCTAssertFalse(MiniChimeraParameterCatalog.definitions.contains { $0.id == 0x8002 })
     }
 
     /// Clamp: finite values clamp into range, non-finite values return the
@@ -132,11 +124,8 @@ final class MiniChimeraStateTests: XCTestCase {
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(9, 99), MiniChimeraParameterCatalog.definition(id: 9)!.maxValue)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, 5), 2)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, -5), 0)
-        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, 50), 38)
+        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, 150), 98)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, -3), 0)
-        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationDictionaryAddress, 7.5), 7.5)
-        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationDictionaryAddress, 200), 127)
-        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationDictionaryAddress, -3), 0)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(0, .nan), MiniChimeraParameterCatalog.definition(id: 0)!.defaultValue)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, .infinity),
             MiniChimeraParameterCatalog.defaultGain)
@@ -159,20 +148,17 @@ final class MiniChimeraStateTests: XCTestCase {
     // MARK: - Saved state
 
     /// The default state: complete (30 float values), every value at its
-    /// definition default, pronunciation "AA" (raw 0), dictionary 76.
+    /// definition default, pronunciation row 0 (ɑ).
     func testDefaultState() {
         let state = MiniChimeraSavedState()
-        XCTAssertEqual(state.values.count, MiniChimeraParameterCatalog.definitions.count - 2)
+        XCTAssertEqual(state.values.count, MiniChimeraParameterCatalog.definitions.count - 1)
         XCTAssertEqual(state.values[MiniChimeraParameterCatalog.masterGainAddress], MiniChimeraParameterCatalog.defaultGain)
         XCTAssertEqual(state.pronunciation, .aa)
-        XCTAssertEqual(state.dictionary, MiniChimeraSavedState.supportedDictionary)
-        XCTAssertEqual(state.dictionary, 76)
         // The default pronunciation is the catalog's pronunciation default.
         XCTAssertEqual(Int(state.pronunciation.rawValue),
             Int(MiniChimeraParameterCatalog.pronunciation.defaultValue))
         for definition in MiniChimeraParameterCatalog.definitions
-        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress
-            && definition.id != MiniChimeraParameterCatalog.pronunciationDictionaryAddress {
+        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress {
             XCTAssertEqual(state.values[definition.id], definition.defaultValue)
         }
     }
@@ -186,46 +172,39 @@ final class MiniChimeraStateTests: XCTestCase {
         state.pronunciation = .er // raw catalog index 7
 
         let dictionary = state.dictionaryRepresentation()
-        XCTAssertEqual(dictionary.count, 4)
-        XCTAssertEqual((dictionary["version"] as? NSNumber)?.intValue, 1)
+        XCTAssertEqual(dictionary.count, 3)
+        XCTAssertEqual((dictionary["version"] as? NSNumber)?.intValue, 2)
         XCTAssertEqual((dictionary["pronunciation"] as? NSNumber)?.intValue, 7)
-        XCTAssertEqual((dictionary["dictionary"] as? NSNumber)?.intValue, 76)
+        XCTAssertNil(dictionary["dictionary"], "no dictionary key exists any more")
         let parameters = dictionary["parameters"] as! [String: NSNumber]
         XCTAssertEqual(parameters.count, 30)
         XCTAssertEqual(parameters["2"]?.floatValue, 0.5)
         XCTAssertEqual(parameters["32769"]?.floatValue, 1.75)
         XCTAssertNil(parameters["32768"]) // pronunciation lives in its own key
-        XCTAssertNil(parameters["32770"]) // the dictionary too
 
         let restored = try MiniChimeraSavedState(dictionary: dictionary as! [AnyHashable: Any])
         XCTAssertEqual(restored, state)
         XCTAssertEqual(restored.pronunciation, .er)
-        XCTAssertEqual(restored.dictionary, 76)
         // The failable NSDictionary entry point accepts the same form.
         XCTAssertNotNil(MiniChimeraSavedState(dictionary: dictionary))
     }
 
-    /// A state written before the dictionary parameter existed (no
-    /// "dictionary" key) is still version 1 and defaults to the ARPABET
-    /// dictionary.
-    func testOldStateWithoutDictionaryKeyDefaultsToARPABET() throws {
-        var dictionary = canonicalDictionary()
-        dictionary.removeValue(forKey: "dictionary")
-        let restored = try MiniChimeraSavedState(dictionary: dictionary)
-        XCTAssertEqual(restored.dictionary, 76)
-        XCTAssertEqual(restored, MiniChimeraSavedState(),
-                       "an old default state equals the current default state")
-        // The failable entry point accepts it as well.
-        XCTAssertNotNil(MiniChimeraSavedState(dictionary: dictionary as NSDictionary))
+    /// Version 1 states — the old 39-entry catalog format with its
+    /// separate "dictionary" key — are refused wholesale: no
+    /// compatibility work.
+    func testVersionOneStateIsRejected() throws {
+        var versionOne = canonicalDictionary()
+        versionOne["version"] = NSNumber(value: 1)
+        versionOne["dictionary"] = NSNumber(value: 76)
+        assertThrows(.unsupportedVersion(1), from: versionOne)
+        XCTAssertNil(MiniChimeraSavedState(dictionary: versionOne as NSDictionary))
 
-        // A modified old state keeps its values and still defaults.
-        var modified = dictionary
-        var parameters = try parametersDictionary(of: modified)
-        parameters["5"] = NSNumber(value: Float(0.25))
-        modified["parameters"] = parameters
-        let restoredModified = try MiniChimeraSavedState(dictionary: modified)
-        XCTAssertEqual(restoredModified.values[5], 0.25)
-        XCTAssertEqual(restoredModified.dictionary, 76)
+        // The canonical v2 form stripped of its "dictionary" extra key
+        // (the shape a v1 save would have had, modulo the version) still
+        // only fails on the version.
+        var stripped = canonicalDictionary()
+        stripped["version"] = NSNumber(value: 1)
+        assertThrows(.unsupportedVersion(1), from: stripped)
     }
 
     /// Missing values are rejected: each top-level key, and one parameter
@@ -244,8 +223,8 @@ final class MiniChimeraStateTests: XCTestCase {
     }
 
     /// Wrong types are rejected: a string version, a non-dictionary
-    /// "parameters", string and boolean parameter values, a boolean or
-    /// string pronunciation, and a boolean or string dictionary.
+    /// "parameters", string and boolean parameter values, and a boolean
+    /// or string pronunciation.
     func testWrongTypeRejections() throws {
         var dictionary = canonicalDictionary()
         dictionary["version"] = "one"
@@ -274,14 +253,6 @@ final class MiniChimeraStateTests: XCTestCase {
         dictionary = canonicalDictionary()
         dictionary["pronunciation"] = true
         assertThrows(.pronunciationWrongType, from: dictionary)
-
-        dictionary = canonicalDictionary()
-        dictionary["dictionary"] = "arpabet"
-        assertThrows(.dictionaryWrongType, from: dictionary)
-
-        dictionary = canonicalDictionary()
-        dictionary["dictionary"] = true
-        assertThrows(.dictionaryWrongType, from: dictionary)
     }
 
     /// Non-finite parameter values (NaN, both infinities) are rejected.
@@ -301,8 +272,8 @@ final class MiniChimeraStateTests: XCTestCase {
     }
 
     /// Out-of-range values are rejected: an engine parameter beyond its
-    /// range, the gain beyond 0...2, the pronunciation beyond 0...38 or
-    /// fractional, the dictionary beyond 0...127 or fractional.
+    /// range, the gain beyond 0...2, and the pronunciation beyond
+    /// 0...98 or fractional.
     func testOutOfRangeRejections() throws {
         var dictionary = canonicalDictionary()
         var parameters = try parametersDictionary(of: dictionary)
@@ -316,45 +287,65 @@ final class MiniChimeraStateTests: XCTestCase {
         dictionary["parameters"] = parameters
         assertThrows(.parameterOutOfRange(32769), from: dictionary)
 
-        for bad: Double in [39, -1, 2.5] {
+        for bad: Double in [99, -1, 2.5] {
             dictionary = canonicalDictionary()
             dictionary["pronunciation"] = NSNumber(value: bad)
             assertThrows(.pronunciationOutOfRange(Int(bad)), from: dictionary)
         }
-
-        for bad: Double in [-1, 128, 1000, 76.5, -0.5] {
+        // The full 0...98 catalog range loads.
+        for good in [0, 39, 98] {
             dictionary = canonicalDictionary()
-            dictionary["dictionary"] = NSNumber(value: bad)
-            assertThrows(.dictionaryOutOfRange(Int(bad)), from: dictionary)
+            dictionary["pronunciation"] = NSNumber(value: good)
+            let restored = try MiniChimeraSavedState(dictionary: dictionary)
+            XCTAssertEqual(restored.pronunciation, Pronunciation(rawValue: UInt8(good)))
         }
     }
 
-    /// A whole dictionary within 0...127 that is not the supported ARPABET
-    /// one is rejected as unsupported — never treated as ARPABET.
-    func testUnsupportedDictionaryRejections() throws {
-        for bad in [0, 1, 75, 77, 100, 127] {
+    /// Huge integral and non-finite pronunciation values throw
+    /// `pronunciationOutOfRange` instead of trapping: the Double is
+    /// bounded against 0...98 before any Int conversion, and the
+    /// error's associated value comes from NSNumber.intValue, which
+    /// saturates. Both entry points are covered — the throwing
+    /// initializer and the failable NSDictionary convenience (nil,
+    /// never a crash — the host-crash regression).
+    func testHugeAndNonFinitePronunciationThrowInsteadOfTrapping() {
+        for hostile: Double in [1e300, -1e300, .greatestFiniteMagnitude,
+                                 -.greatestFiniteMagnitude, .nan, .infinity, -.infinity] {
             var dictionary = canonicalDictionary()
-            dictionary["dictionary"] = NSNumber(value: bad)
-            assertThrows(.dictionaryUnsupported(bad), from: dictionary)
+            dictionary["pronunciation"] = NSNumber(value: hostile)
+            XCTAssertThrowsError(try MiniChimeraSavedState(dictionary: dictionary)) { error in
+                guard case MiniChimeraSavedStateError.pronunciationOutOfRange(_) = error else {
+                    return XCTFail("expected pronunciationOutOfRange, got \(error)")
+                }
+            }
+            XCTAssertNil(MiniChimeraSavedState(dictionary: dictionary as NSDictionary),
+                         "the failable convenience returns nil, never crashes")
         }
-        // The supported value loads.
-        var dictionary = canonicalDictionary()
-        dictionary["dictionary"] = NSNumber(value: 76)
-        XCTAssertEqual(try MiniChimeraSavedState(dictionary: dictionary).dictionary, 76)
     }
 
-    /// Non-finite dictionary values are rejected.
-    func testNonFiniteDictionaryRejections() throws {
-        for bad: Double in [.nan, .infinity, -.infinity] {
+    /// Ordinary out-of-range and fractional values keep their exact
+    /// truncated associated value — the reported semantics are
+    /// unchanged, including the in-range fractional case.
+    func testPronunciationOutOfRangeReportsTruncatedValues() throws {
+        for (bad, reported) in [(99.0, 99), (-1.0, -1), (2.5, 2), (7.5, 7),
+                                (98.9, 98), (-0.5, 0)] {
             var dictionary = canonicalDictionary()
-            dictionary["dictionary"] = NSNumber(value: bad)
-            assertThrows(.dictionaryOutOfRange(NSNumber(value: bad).intValue), from: dictionary)
+            dictionary["pronunciation"] = NSNumber(value: bad)
+            assertThrows(.pronunciationOutOfRange(reported), from: dictionary)
+            XCTAssertNil(MiniChimeraSavedState(dictionary: dictionary as NSDictionary))
+        }
+        // The range boundary itself stays valid, end to end.
+        for good: Double in [0, 39, 98] {
+            var dictionary = canonicalDictionary()
+            dictionary["pronunciation"] = NSNumber(value: good)
+            let state = try MiniChimeraSavedState(dictionary: dictionary)
+            XCTAssertEqual(state.pronunciation, Pronunciation(rawValue: UInt8(good)))
         }
     }
 
     /// Unknown future versions are rejected.
     func testFutureVersionRejected() {
-        for future in [2, 3, -1] {
+        for future in [3, 4, -1] {
             var dictionary = canonicalDictionary()
             dictionary["version"] = NSNumber(value: future)
             assertThrows(.unsupportedVersion(future), from: dictionary)
@@ -362,11 +353,14 @@ final class MiniChimeraStateTests: XCTestCase {
     }
 
     /// Extra keys are tolerated for forward compatibility: unknown
-    /// top-level keys and unknown entries inside "parameters".
+    /// top-level keys (including a stray old "dictionary" key, which the
+    /// version-2 format simply does not have) and unknown entries
+    /// inside "parameters".
     func testExtraKeysTolerated() throws {
         var dictionary = canonicalDictionary()
         dictionary["future"] = "anything"
         dictionary["another"] = 42
+        dictionary["dictionary"] = NSNumber(value: 76) // an old stray key: ignored
         var parameters = try parametersDictionary(of: dictionary)
         parameters["9999"] = NSNumber(value: 0) // unknown address
         parameters["not-an-address"] = "ignored"
@@ -380,7 +374,7 @@ final class MiniChimeraStateTests: XCTestCase {
         let good = MiniChimeraSavedState().dictionaryRepresentation()
         XCTAssertNotNil(MiniChimeraSavedState(dictionary: good))
         let bad = good.mutableCopy() as! NSMutableDictionary
-        bad["version"] = 2
+        bad["version"] = 3
         XCTAssertNil(MiniChimeraSavedState(dictionary: bad))
     }
 

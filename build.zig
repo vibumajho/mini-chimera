@@ -89,6 +89,9 @@ pub fn build(b: *std.Build) void {
     // ChimeraUI.h is part of the translation so the exported Zig API and
     // the shared UI consume the C header's own MCUIHost type.
     c_translate.addIncludePath(b.path("SwiftPackages/MiniChimera/Sources/ChimeraUI/include"));
+    // virtual_midi.h (same directory as bindings.h) resolves relative to its
+    // includer; the explicit path keeps the translation robust regardless.
+    c_translate.addIncludePath(b.path("gui/src"));
     const c_bindings = c_translate.createModule();
 
     const gui_mod = b.createModule(.{
@@ -99,6 +102,16 @@ pub fn build(b: *std.Build) void {
     });
     gui_mod.addImport("c", c_bindings);
     gui_mod.addCSourceFile(.{ .file = b.path("gui/src/raygui_impl.c") });
+    // Virtual-MIDI standalone destination: platform-free protocol/queue
+    // (virtual_midi.c) plus the CoreMIDI shim (virtual_midi_coremidi.c,
+    // clean stubs on non-macOS). Executable-only: plugin-ui never links
+    // CoreMIDI or these objects.
+    gui_mod.addCSourceFile(.{ .file = b.path("gui/src/virtual_midi.c") });
+    gui_mod.addCSourceFile(.{ .file = b.path("gui/src/virtual_midi_coremidi.c") });
+    if (target.result.os.tag == .macos) {
+        gui_mod.linkFramework("CoreMIDI", .{});
+        gui_mod.linkFramework("CoreFoundation", .{});
+    }
     gui_mod.addIncludePath(b.path("vendor/raylib/src"));
     gui_mod.addIncludePath(b.path("vendor/raygui/src"));
     gui_mod.addIncludePath(b.path("engine/include"));
@@ -127,9 +140,10 @@ pub fn build(b: *std.Build) void {
     // PLATFORM_* macro (no GLFW) — plus the raylib draw modules. The build
     // defines SUPPORT_CUSTOM_FRAME_CONTROL=1 (the host drives frames) and
     // disables raudio (the AU renders audio itself). Unresolved engine
-    // CATALOG/metadata symbols (chimera_arpabet_*, chimera_phoneme_*,
-    // chimera_parameter_name/unit/range — instance-free functions the shared
-    // UI calls directly) are resolved by the host, which links the engine
+    // CATALOG/metadata symbols (the canonical chimera_phoneme_* catalog,
+    // validity/category metadata, and chimera_parameter_name/unit/range —
+    // instance-free functions the shared UI calls directly) are resolved by
+    // the host, which links the engine
     // static library; the goal (verified by the direct-call audit in
     // gui/src/ui.zig) is zero unresolved chimera INSTANCE symbols here.
     // Installed as zig-out/lib/libChimeraUI.a; not part of the default
@@ -220,6 +234,38 @@ pub fn build(b: *std.Build) void {
     runner.addArtifactArg(test_exe);
     runner.step.dependOn(&test_exe.step);
     test_step.dependOn(&runner.step);
+
+    // Virtual-MIDI standalone protocol test executable: built here (it links
+    // only the platform-free virtual_midi.c — no CoreMIDI, no engine), but its
+    // scenarios are never run by the build system itself. `zig build
+    // test-virtual-midi` builds it once and hands the binary to the standard
+    // Python runner, which fans the scenarios out in parallel exactly like
+    // the engine's `test` step.
+    const vm_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    vm_test_mod.addIncludePath(b.path("gui/src"));
+    vm_test_mod.addCSourceFile(.{ .file = b.path("gui/src/virtual_midi.c") });
+    vm_test_mod.addCSourceFile(.{ .file = b.path("gui/tests/test_virtual_midi.c") });
+    const vm_test_exe = b.addExecutable(.{
+        .name = "virtual_midi_test",
+        .root_module = vm_test_mod,
+    });
+
+    const vm_test_step = b.step("test-virtual-midi", "Build the virtual-MIDI protocol test executable once, then run Scripts/run_tests.py over it");
+    const vm_runner = b.addSystemCommand(&.{
+        "uv",
+        "run",
+        "--no-project",
+        "python3",
+        "Scripts/run_tests.py",
+    });
+    vm_runner.cwd = b.path(".");
+    vm_runner.addArtifactArg(vm_test_exe);
+    vm_runner.step.dependOn(&vm_test_exe.step);
+    vm_test_step.dependOn(&vm_runner.step);
 }
 
 fn buildRaylib(

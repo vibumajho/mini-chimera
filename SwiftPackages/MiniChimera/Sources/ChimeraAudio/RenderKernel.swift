@@ -233,14 +233,10 @@ extension ChimeraRenderEngine {
             applyBodyMix(gender: gender, age: age)
         case .selectPhoneme:
             guard let phoneme = Pronunciation(rawValue: UInt8(truncatingIfNeeded: command.address)) else { return }
-            // auxiliary bit 0: emit; bits 8...15: channel; bits 16...23:
-            // the pronunciation dictionary the emission carries (clamped,
-            // so a malformed stamp can never trip the protocol
-            // precondition).
+            // auxiliary bit 0: emit; bits 8...15: channel.
             let emit = command.auxiliary & 1 == 1
             let channel = min(UInt8(truncatingIfNeeded: command.auxiliary >> 8), 15)
-            let dictionary = min(UInt8(truncatingIfNeeded: command.auxiliary >> 16), 127)
-            selectPhoneme(phoneme, dictionary: dictionary, emit: emit, channel: channel,
+            selectPhoneme(phoneme, emit: emit, channel: channel,
                           midiEmitter: midiEmitter, blockTimestamp: blockTimestamp, mirror: false)
         case .previewStart:
             if let phoneme = Pronunciation(rawValue: UInt8(truncatingIfNeeded: command.address)) {
@@ -279,13 +275,11 @@ extension ChimeraRenderEngine {
     }
 
     /// Host parameter routing: addresses `0...28` are engine parameters,
-    /// the pronunciation address selects a phoneme (raw index), the
-    /// dictionary address the pronunciation dictionary (exact ARPABET
-    /// value only), the gain address the master gain. With `mirror`
-    /// (host-sourced events, which never passed through a producer) the
-    /// accepted value is mirrored at render; optimistic ring events
-    /// arrive pre-mirrored and apply silently. Neither path ever emits
-    /// MIDI.
+    /// the pronunciation address selects a phoneme (raw index), the gain
+    /// address the master gain. With `mirror` (host-sourced events,
+    /// which never passed through a producer) the accepted value is
+    /// mirrored at render; optimistic ring events arrive pre-mirrored
+    /// and apply silently. Neither path ever emits MIDI.
     private func applyParameter(address: AUParameterAddress, value: AUValue, mirror: Bool) {
         guard value.isFinite else { return }
         if address < ChimeraAudioAddress.parameterCount {
@@ -293,20 +287,9 @@ extension ChimeraRenderEngine {
         } else if address == ChimeraAudioAddress.pronunciation {
             let index = Int(value.rounded(.toNearestOrAwayFromZero))
             guard index >= 0, index < ChimeraAudioAddress.pronunciationCount else { return }
-            selectPhoneme(Pronunciation(rawValue: UInt8(index))!, dictionary: selectedDictionary,
+            selectPhoneme(Pronunciation(rawValue: UInt8(index))!,
                           emit: false, channel: 0,
                           midiEmitter: nil, blockTimestamp: 0, mirror: mirror)
-        } else if address == ChimeraAudioAddress.pronunciationDictionary {
-            // Host list and node-array events bypass the producers, so
-            // the exact ARPABET dictionary rule is enforced here too: any
-            // other whole number or fractional value is ignored without
-            // a state change, never treated as a dictionary.
-            guard value == ChimeraAudioAddress.pronunciationDictionaryDefault else { return }
-            selectedDictionary = Pronunciation.arpabetDictionary
-            if mirror {
-                mirrorStore(ChimeraAudioMirrorSlot.dictionary,
-                            ChimeraAudioAddress.pronunciationDictionaryDefault)
-            }
         } else if address == ChimeraAudioAddress.masterGain {
             setMasterGain(value, mirror: mirror)
         }
@@ -400,10 +383,11 @@ extension ChimeraRenderEngine {
     /// the started bit; optimistic queue/schedule selections were already
     /// mirrored by their producer and apply silently. The explicit UI
     /// emit path is the only thing that ever echoes the pronunciation
-    /// NRPN, exactly once per command, its CC6 carrying `dictionary` (the
-    /// selected pronunciation dictionary the producer stamped into the
-    /// command) — incoming NRPN and host parameter automation never emit.
-    private func selectPhoneme(_ phoneme: Pronunciation, dictionary: UInt8, emit: Bool, channel: UInt8,
+    /// NRPN, exactly once per command, carrying the phoneme's value in
+    /// the IPA dictionary (CC6 = 73, CC38 = the raw catalog index /
+    /// `ipaValue`, not the canonical `id`) — incoming NRPN and host
+    /// parameter automation never emit.
+    private func selectPhoneme(_ phoneme: Pronunciation, emit: Bool, channel: UInt8,
                                midiEmitter: ((MIDIChannelVoiceMessage, AUEventSampleTime) -> Void)?,
                                blockTimestamp: AUEventSampleTime,
                                mirror: Bool) {
@@ -415,7 +399,7 @@ extension ChimeraRenderEngine {
             transitionSoundingVoice(to: phoneme)
         }
         if emit, let midiEmitter {
-            PronunciationNRPN.forEachMessage(for: phoneme, dictionary: dictionary, channel: channel) {
+            PronunciationNRPN.forEachMessage(for: phoneme, channel: channel) {
                 midiEmitter($0, blockTimestamp)
             }
         }
@@ -447,12 +431,11 @@ extension ChimeraRenderEngine {
         let kind = status & 0xF0
         if kind == 0xB0 {
             // Every CC passes through this channel's pronunciation
-            // decoder; a valid CC38 under the 0/0 NRPN selection with the
-            // ARPABET dictionary selects a phoneme (mirrored, never
-            // echoed).
+            // decoder; a valid CC38 under the 0/0 NRPN selection with a
+            // stored CC6 selects a phoneme (mirrored, never echoed).
             let message = MIDIChannelVoiceMessage(status: status, controller: d1, value: d2)
             if let phoneme = voice.decoders[Int(channel)].consume(message) {
-                selectPhoneme(phoneme, dictionary: selectedDictionary, emit: false, channel: channel,
+                selectPhoneme(phoneme, emit: false, channel: channel,
                               midiEmitter: nil, blockTimestamp: 0, mirror: true)
             }
         }
@@ -823,7 +806,7 @@ extension ChimeraRenderEngine {
             mirrorStore(ChimeraAudioMirrorSlot.gain, ramp.endValue)
         } else if ramp.address == ChimeraAudioAddress.pronunciation {
             if let phoneme = Pronunciation(rawValue: UInt8(ramp.endValue)) {
-                selectPhoneme(phoneme, dictionary: selectedDictionary, emit: false, channel: 0,
+                selectPhoneme(phoneme, emit: false, channel: 0,
                               midiEmitter: nil, blockTimestamp: 0, mirror: true)
             }
         }

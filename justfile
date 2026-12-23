@@ -16,6 +16,12 @@ run:
 test:
     zig build test
 
+# Build the virtual-MIDI protocol test executable once, then run
+# Scripts/run_tests.py over it (engine-independent: runs without the engine
+# catalog changes).
+test-virtual-midi:
+    zig build test-virtual-midi
+
 # Build only the standalone AUv2 component (no app bundle or registration).
 au: au-selftest
     uv run --no-project python3 Scripts/build_au.py

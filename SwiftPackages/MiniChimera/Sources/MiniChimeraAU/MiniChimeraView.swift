@@ -190,7 +190,7 @@ private enum MCUIHostCallbacks {
         }
     }
 
-    /// MCUIHost.get_phoneme (engine ARPAbet catalog index).
+    /// MCUIHost.get_phoneme (engine phoneme catalog index).
     static let getPhoneme: @convention(c) (UnsafeMutableRawPointer?) -> Int32 = { context in
         let boxedModel = MainThreadBox<AnyObject>(
             value: context.map { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() })

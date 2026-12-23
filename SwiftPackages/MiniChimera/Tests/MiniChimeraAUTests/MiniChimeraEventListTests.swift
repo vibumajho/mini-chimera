@@ -151,11 +151,12 @@ final class MiniChimeraEventListTests: XCTestCase {
     }
 
     /// The UI's explicit phoneme send on the main thread (XCTest runs
-    /// test methods on the main thread).
+    /// test methods on the main thread). The symbol is the phoneme's
+    /// canonical IPA — "i" for IY.
     private func uiSelectIY() {
         let target = component // Sendable (@unchecked) snapshot for the hop
         MainActor.assumeIsolated {
-            target.uiSelectPhoneme("IY")
+            target.uiSelectPhoneme("i")
         }
     }
 
@@ -196,12 +197,14 @@ final class MiniChimeraEventListTests: XCTestCase {
     }
 
     /// The six pronunciation NRPN words for IY on channel 0, in protocol
-    /// order (matches ChimeraCore's PronunciationNRPN message stream).
+    /// order (matches ChimeraCore's PronunciationNRPN message stream):
+    /// CC6 carries the IPA dictionary (73), CC38 the canonical catalog
+    /// index of IY (10).
     private let iyWords: [UInt32] = [
         ump1(status: 0xB0, data1: 99, data2: 0),
         ump1(status: 0xB0, data1: 98, data2: 0),
-        ump1(status: 0xB0, data1: 6, data2: 76),
-        ump1(status: 0xB0, data1: 38, data2: 0x69), // 'i'
+        ump1(status: 0xB0, data1: 6, data2: 73),
+        ump1(status: 0xB0, data1: 38, data2: 10),
         ump1(status: 0xB0, data1: 101, data2: 127),
         ump1(status: 0xB0, data1: 100, data2: 127),
     ]

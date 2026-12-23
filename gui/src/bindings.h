@@ -9,9 +9,13 @@
  * ChimeraUI.h (Sources/ChimeraUI/include) is included so the exported Zig
  * API (gui/src/api.zig) and the shared UI (gui/src/ui.zig) use the C
  * header's own translated MCUIHost — the header stays the single source of
- * truth for the public ABI.
+ * truth for the public ABI. virtual_midi.h is the standalone virtual-MIDI
+ * destination (protocol/queue/voice logic + CoreMIDI shim API); it is
+ * declarations only, so plugin-ui's shared translation of this header stays
+ * free of any CoreMIDI dependency.
  */
 #include "raylib.h"
 #include "raygui.h"
 #include "chimera.h"
 #include "ChimeraUI.h"
+#include "virtual_midi.h"

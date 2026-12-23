@@ -23,17 +23,13 @@ public enum MiniChimeraParameterCatalog {
     /// address: `0 ... CHIMERA_PARAM_COUNT - 1` (29).
     public static let engineParameterCount: Int = Int(CHIMERA_PARAM_COUNT.rawValue)
 
-    /// Pronunciation: indexed over the 39 ARPAbet labels (`Pronunciation`
-    /// catalog indices `0...38`).
+    /// Pronunciation: indexed over the 99 `Pronunciation` catalog rows
+    /// (raw indices `0...98`), each labeled with its canonical IPA
+    /// followed by its ASCII X-SAMPA in parentheses.
     public static let pronunciationAddress: AudioUnitParameterID = 0x8000
 
     /// Master output gain: linear `0...2`, default `defaultGain` (1).
     public static let masterGainAddress: AudioUnitParameterID = 0x8001
-
-    /// Pronunciation dictionary: indexed `0...127`, default the ARPABET
-    /// dictionary (76); only the exact ARPABET dictionary is accepted as
-    /// a value.
-    public static let pronunciationDictionaryAddress: AudioUnitParameterID = 0x8002
 
     /// The master gain default.
     public static let defaultGain: Float = 1
@@ -84,8 +80,9 @@ public enum MiniChimeraParameterCatalog {
     /// `definitions[0..<engineParameterCount]`.
     public static let engineDefinitions: [Definition] = makeEngineDefinitions()
 
-    /// The pronunciation parameter (`0x8000`): indexed `0...38`, default 0
-    /// ("AA"), with the 39 ARPAbet labels as value strings.
+    /// The pronunciation parameter (`0x8000`): indexed `0...98`, default
+    /// 0 (row 0, "ɑ (A)"), with the 99 IPA (X-SAMPA) labels as value
+    /// strings.
     public static let pronunciation: Definition = makePronunciationDefinition()
 
     /// The master gain parameter (`0x8001`): linear `0...2`,
@@ -101,28 +98,19 @@ public enum MiniChimeraParameterCatalog {
         valueStrings: nil
     )
 
-    /// The pronunciation dictionary parameter (`0x8002`): indexed
-    /// `0...127`, default the ARPABET dictionary (76). Only the exact
-    /// ARPABET dictionary is accepted as a value; the parameter exists so
-    /// hosts can see and restate the selection.
-    public static let pronunciationDictionary: Definition = Definition(
-        id: pronunciationDictionaryAddress,
-        name: "Pronunciation Dictionary",
-        minValue: 0,
-        maxValue: 127,
-        defaultValue: Float(Pronunciation.arpabetDictionary),
-        unit: .indexed,
-        unitName: nil,
-        valueStrings: nil
-    )
-
-    /// Every parameter (32): the engine parameters in index order, then
-    /// pronunciation, then master gain, then the pronunciation dictionary
-    /// (stable-address order).
+    /// Every parameter (31): the engine parameters in index order, then
+    /// pronunciation, then master gain (stable-address order).
+    ///
+    /// The order itself carries no Logic-specific trick: host MPE/MIDI
+    /// Mono Mode UI is kept off through the component's explicit
+    /// `kAudioUnitProperty_SupportsMPE` metadata (0 — this monophonic
+    /// unit does not support MPE; see MiniChimeraComponent's property
+    /// handling), not through parameter placement.
     public static let definitions: [Definition] =
-        engineDefinitions + [pronunciation, masterGain, pronunciationDictionary]
+        engineDefinitions + [pronunciation, masterGain]
 
-    /// The default value of every parameter, keyed by address (32 entries).
+    /// The default value of every parameter, keyed by address (31
+    /// entries).
     public static let defaultValues: [AudioUnitParameterID: Float] = {
         var values: [AudioUnitParameterID: Float] = [:]
         for definition in definitions { values[definition.id] = definition.defaultValue }
@@ -136,13 +124,12 @@ public enum MiniChimeraParameterCatalog {
         if let index = engineIndex(for: id) { return engineDefinitions[index] }
         if id == pronunciationAddress { return pronunciation }
         if id == masterGainAddress { return masterGain }
-        if id == pronunciationDictionaryAddress { return pronunciationDictionary }
         return nil
     }
 
-    /// The engine `ChimeraParameter` index for an engine-parameter address;
-    /// nil for pronunciation, master gain, the pronunciation dictionary and
-    /// unknown addresses.
+    /// The engine `ChimeraParameter` index for an engine-parameter
+    /// address; nil for pronunciation, master gain and unknown
+    /// addresses.
     public static func engineIndex(for id: AudioUnitParameterID) -> Int? {
         guard id < AudioUnitParameterID(engineParameterCount) else { return nil }
         return Int(id)
@@ -189,7 +176,10 @@ public enum MiniChimeraParameterCatalog {
     }
 
     private static func makePronunciationDefinition() -> Definition {
-        let labels = Pronunciation.allCases.map(\.twoLetter)
+        // The AU's native pronunciation labels: canonical Unicode IPA
+        // followed by the ASCII X-SAMPA in parentheses, e.g. "ɑ (A)",
+        // "tʃ (tS)", "ɚ (@`)" — hosts render these with their own fonts.
+        let labels = Pronunciation.allCases.map(\.valueLabel)
         return Definition(
             id: pronunciationAddress,
             name: "Pronunciation",

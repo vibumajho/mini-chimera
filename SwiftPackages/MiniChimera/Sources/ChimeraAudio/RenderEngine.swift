@@ -73,8 +73,8 @@ private final class CommandStampBox {
 /// Realtime discipline inside every `render(...)` overload: no allocation,
 /// no blocking lock (the bridge queue's `try_pop` is nonblocking by
 /// design; the schedule ring is lock-free), no Objective-C, no `String`,
-/// no arrays built. The 39 two-letter phoneme symbols are captured as
-/// precomputed C strings at allocation, and the `Pronunciation` lookup
+/// no arrays built. The 99 canonical-IPA phoneme C strings are captured
+/// as precomputed pointers at allocation, and the `Pronunciation` lookup
 /// tables are prewarmed there as well.
 ///
 /// Head publication: the render thread owns the engine instance, so the
@@ -168,13 +168,6 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     /// mirror's phoneme word holds the optimistic target instead; the two
     /// converge as the render thread applies queued selections.
     var selected: Pronunciation = ChimeraRenderEngine.defaultPhoneme
-    /// The engine's actual pronunciation dictionary (render thread +
-    /// lifecycle): the byte an explicit UI emission carries in CC6. Only
-    /// the ARPABET dictionary is ever accepted, so this holds exactly that
-    /// value; the mirror's dictionary slot (31) holds the optimistic
-    /// target the producers publish. Host changes never emit, so the
-    /// field only reaches the wire through an explicit UI send.
-    var selectedDictionary: UInt8 = Pronunciation.arpabetDictionary
     var masterGain: Float = ChimeraAudioAddress.masterGainDefault
     /// The manual preview pitch target (validated at its producer). This
     /// is the preview-only target the `.manualPitch` command stores; it
@@ -309,8 +302,6 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
         // preview target, so the seeded display, the preview target and a
         // not-yet-started engine all agree before the first render.
         mirrorStore(ChimeraAudioMirrorSlot.pitch, Self.defaultManualPitch)
-        mirrorStore(ChimeraAudioMirrorSlot.dictionary,
-                    ChimeraAudioAddress.pronunciationDictionaryDefault)
         chimera_bridge_mirror_set_phoneme(mirror, UInt32(Self.defaultPhoneme.rawValue))
         chimera_bridge_mirror_set_generation(mirror, 0)
     }
@@ -357,26 +348,92 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
         guard let instance = chimera_create() else { return false }
         engine = instance
 
-        // Precomputed C strings for all 39 two-letter symbols, captured
-        // from the engine's own stable catalog and cross-checked against
-        // Pronunciation's table order, so an index can never name the wrong
-        // phoneme. This also prewarms Pronunciation's lookup tables off the
-        // realtime thread.
+        // Precomputed canonical-IPA C strings for all 99 catalog rows,
+        // captured from the engine's own stable catalog
+        // (`chimera_phoneme_ipa`) and cross-checked row by row against
+        // the ChimeraCore `Pronunciation` mirror — count, IPA, X-SAMPA,
+        // base ARPAbet, the canonical `id` ↔ AU `rawValue` mapping in
+        // both directions, the NRPN dictionary constants and both
+        // dictionary-local wire values, both index lookups and the
+        // resolver's own `chimera_phoneme_valid` — so a row can never
+        // name the wrong phoneme and the two catalogs can never drift
+        // apart. A violated contract fails the allocation loudly. This
+        // also prewarms Pronunciation's lookup tables off the realtime
+        // thread.
+        let rowCount = Pronunciation.allCases.count
+        guard chimera_phoneme_count() == UInt32(rowCount),
+              PronunciationDictionary.allCases.count == 2,
+              PronunciationDictionary.ipa.rawValue == UInt8(CHIMERA_NRPN_DICTIONARY_IPA),
+              PronunciationDictionary.arpabet.rawValue == UInt8(CHIMERA_NRPN_DICTIONARY_ARPABET)
+        else {
+            releaseResourcesInternal()
+            return false
+        }
         var catalog: [UnsafePointer<CChar>] = []
-        catalog.reserveCapacity(ChimeraAudioAddress.pronunciationCount)
-        for index in 0..<ChimeraAudioAddress.pronunciationCount {
-            guard let symbol = chimera_arpabet_symbol(UInt32(index)),
-                  let phoneme = Pronunciation(rawValue: UInt8(index)),
-                  strcmp(symbol, phoneme.twoLetter) == 0 else {
+        catalog.reserveCapacity(rowCount)
+        for phoneme in Pronunciation.allCases {
+            let index = UInt32(phoneme.rawValue)
+            guard let ipa = chimera_phoneme_ipa(index),
+                  strcmp(ipa, phoneme.ipa) == 0,
+                  let xSampa = chimera_phoneme_xsampa(index),
+                  strcmp(xSampa, phoneme.xSampa) == 0,
+                  phoneme.ipa.withCString({ chimera_phoneme_valid($0) == 1 }),
+                  phoneme.ipa.withCString({ chimera_phoneme_index($0) == Int32(phoneme.rawValue) }),
+                  // The canonical IPA-number ID and the AU raw index map
+                  // one-to-one in both directions, exactly as in C.
+                  chimera_phoneme_id(index) == phoneme.id,
+                  chimera_phoneme_index_for_id(phoneme.id) == Int32(phoneme.rawValue),
+                  // The original one-letter ARPAbet values must agree
+                  // row by row (-1 where the ARPAbet dictionary has no
+                  // value), and each byte must resolve back to its row.
+                  chimera_phoneme_arpabet_value(index)
+                      == (phoneme.arpabetValue.map { Int32($0) } ?? -1)
+            else {
                 releaseResourcesInternal()
                 return false
             }
-            catalog.append(symbol)
+            if let arpabetValue = phoneme.arpabetValue {
+                guard chimera_phoneme_index_for_arpabet_value(UInt32(arpabetValue))
+                          == Int32(phoneme.rawValue)
+                else {
+                    releaseResourcesInternal()
+                    return false
+                }
+            }
+            if let arpabet = phoneme.arpabet {
+                guard let arpabetC = chimera_phoneme_arpabet(index),
+                      strcmp(arpabetC, arpabet) == 0,
+                      arpabet.withCString({ chimera_phoneme_index($0) == Int32(phoneme.rawValue) })
+                else {
+                    releaseResourcesInternal()
+                    return false
+                }
+            } else {
+                guard chimera_phoneme_arpabet(index) == nil else {
+                    releaseResourcesInternal()
+                    return false
+                }
+            }
+            catalog.append(ipa)
+        }
+        guard chimera_phoneme_id(UInt32(rowCount)) == 0,
+              chimera_phoneme_index_for_id(0) == -1 else {
+            releaseResourcesInternal()
+            return false
         }
         symbols = catalog
         for phoneme in Pronunciation.allCases {
-            _ = Pronunciation(oneLetter: phoneme.oneLetter)
-            _ = Pronunciation(twoLetter: phoneme.twoLetter)
+            _ = Pronunciation(id: phoneme.id)
+            _ = Pronunciation(ipa: phoneme.ipa)
+            if let arpabet = phoneme.arpabet {
+                _ = Pronunciation(arpabet: arpabet)
+            }
+            if let arpabetValue = phoneme.arpabetValue {
+                _ = Pronunciation(arpabetValue: arpabetValue)
+            }
+            // The IPA dictionary's value is the raw index: prewarm the
+            // mapping the emission and the decoder both use.
+            _ = Pronunciation(rawValue: phoneme.ipaValue)
         }
 
         self.sampleRate = sampleRate
@@ -502,10 +559,6 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
         manualPitch = (pitch.isFinite && pitch > 0 && pitch <= Self.pitchMaximum)
             ? pitch
             : Self.defaultManualPitch
-        // The dictionary slot survives reconfigurations untouched (nothing
-        // but validated producers write it); the render-side emission
-        // dictionary reads it back.
-        selectedDictionary = mirroredDictionary()
         let phonemeIndex = chimera_bridge_mirror_phoneme(mirror)
         selected = Pronunciation(rawValue: UInt8(truncatingIfNeeded: phonemeIndex)) ?? Self.defaultPhoneme
     }
@@ -568,10 +621,12 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     /// which a subsequent body morph retargets); while silent the change
     /// only arms the next voice start. With `emitMIDI`, the six-message
     /// pronunciation NRPN is emitted exactly once through the render
-    /// call's MIDI emitter at the current block timestamp, its CC6
-    /// carrying the selected pronunciation dictionary (mirror slot 31);
-    /// without it the selection only changes silently (incoming NRPN and
-    /// host parameter automation never emit).
+    /// call's MIDI emitter at the current block timestamp, carrying the
+    /// phoneme's value in the IPA dictionary (CC6 = 73, CC38 = the
+    /// raw catalog index / `ipaValue`, not the canonical `id`); without
+    /// it the selection only
+    /// changes silently (incoming NRPN and host parameter automation
+    /// never emit).
     @discardableResult
     public func enqueueSelectedPhoneme(_ phoneme: Pronunciation,
                                        emitMIDI: Bool = false,
@@ -579,7 +634,6 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
         guard channel <= 15 else { return false }
         optimisticallySelect(phoneme)
         let auxiliary = (emitMIDI ? UInt32(1) : 0) | UInt32(channel) << 8
-            | UInt32(mirroredDictionary()) << 16
         return enqueue(.selectPhoneme, address: UInt32(phoneme.rawValue), auxiliary: auxiliary)
     }
 
@@ -636,8 +690,8 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     // MARK: - mirror accessors (any thread)
 
     /// Reads one mirror float slot: `0...28` engine parameters by index,
-    /// `ChimeraAudioMirrorSlot.gain`, `ChimeraAudioMirrorSlot.pitch`,
-    /// `ChimeraAudioMirrorSlot.dictionary`. Untouched slots read 0.
+    /// `ChimeraAudioMirrorSlot.gain`, `ChimeraAudioMirrorSlot.pitch`.
+    /// Untouched slots read 0.
     public func mirroredSlot(_ slot: UInt32) -> Float {
         mirrorLoad(slot)
     }
@@ -705,15 +759,6 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
         // Index validated by every caller (0..<29) before this call; the
         // imported C enum's raw-value initializer is non-failable.
         ChimeraParameter(rawValue: UInt32(index))
-    }
-
-    /// The pronunciation dictionary read back from the mirror's slot 31
-    /// for emission and restore: the selected dictionary when the slot
-    /// holds a whole byte, the ARPABET default otherwise. Only the
-    /// ARPABET dictionary is ever accepted, so validated producers mirror
-    /// exactly that value.
-    func mirroredDictionary() -> UInt8 {
-        UInt8(exactly: mirrorLoad(ChimeraAudioMirrorSlot.dictionary)) ?? Pronunciation.arpabetDictionary
     }
 
     /// Clamps one value into a parameter's static engine range

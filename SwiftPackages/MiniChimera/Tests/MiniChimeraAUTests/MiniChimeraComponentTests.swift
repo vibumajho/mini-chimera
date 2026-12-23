@@ -165,11 +165,13 @@ final class MiniChimeraComponentTests: XCTestCase {
         }
         XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 0)
         XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.masterGainAddress).value, 1)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress).value, 76)
-        // Rejections.
+        // The removed dictionary address (0x8002) is an unknown parameter.
         var scratch: AudioUnitParameterValue = 0
         XCTAssertEqual(mc_getParameter(box.impl, 99_999, kAudioUnitScope_Global, 0, &scratch),
                        kAudioUnitErr_InvalidParameter)
+        XCTAssertEqual(mc_getParameter(box.impl, 0x8002, kAudioUnitScope_Global, 0, &scratch),
+                       kAudioUnitErr_InvalidParameter,
+                       "the old dictionary address reads as unknown")
         XCTAssertEqual(mc_getParameter(box.impl, 0, kAudioUnitScope_Output, 0, &scratch),
                        kAudioUnitErr_InvalidScope)
         XCTAssertEqual(mc_getParameter(box.impl, 0, kAudioUnitScope_Global, 1, &scratch),
@@ -235,11 +237,18 @@ final class MiniChimeraComponentTests: XCTestCase {
         // scope exit.
         let array = Unmanaged<CFArray>.fromOpaque(result.bytes.withUnsafeBytes { $0.load(as: UnsafeRawPointer.self) })
             .takeRetainedValue()
-        XCTAssertEqual(CFArrayGetCount(array), 39)
+        XCTAssertEqual(CFArrayGetCount(array), 99)
         let first = unsafeBitCast(CFArrayGetValueAtIndex(array, 0), to: CFString.self) as String
-        XCTAssertEqual(first, "AA")
-        let last = unsafeBitCast(CFArrayGetValueAtIndex(array, 38), to: CFString.self) as String
-        XCTAssertEqual(last, "ZH")
+        XCTAssertEqual(first, "ɑ (A)")
+        let seventh = unsafeBitCast(CFArrayGetValueAtIndex(array, 7), to: CFString.self) as String
+        XCTAssertEqual(seventh, "ɝ (3`)")
+        let affricate = unsafeBitCast(CFArrayGetValueAtIndex(array, 16), to: CFString.self) as String
+        XCTAssertEqual(affricate, "tʃ (tS)")
+        let last = unsafeBitCast(CFArrayGetValueAtIndex(array, 98), to: CFString.self) as String
+        XCTAssertEqual(last, "ɚ (@`)")
+        // The labels are exactly the catalog's IPA (X-SAMPA) value labels.
+        XCTAssertEqual(unsafeBitCast(array, to: NSArray.self) as? [String],
+                       Pronunciation.allCases.map(\.valueLabel))
         // Any other element is refused.
         var size: UInt32 = 8
         XCTAssertEqual(mc_getPropertyInfo(box.impl, kAudioUnitProperty_ParameterValueStrings, kAudioUnitScope_Global,
@@ -321,13 +330,12 @@ final class MiniChimeraComponentTests: XCTestCase {
                                        kAudioUnitScope_Global, 0, 5, 0), noErr)
         XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 5)
 
-        // The dictionary address accepts the exact ARPABET dictionary only.
-        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationDictionaryAddress,
-                                       kAudioUnitScope_Global, 0, 76, 0), noErr)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress).value, 76)
-
-        // Rejections: unknown id, non-finite, wrong scope/element, and a
-        // fractional pronunciation index.
+        // Rejections: unknown id (including the removed dictionary
+        // address), non-finite, wrong scope/element, and a fractional
+        // pronunciation index.
+        XCTAssertEqual(mc_setParameter(box.impl, 0x8002, kAudioUnitScope_Global, 0, 76, 0),
+                       kAudioUnitErr_InvalidParameter,
+                       "the old dictionary address writes as unknown")
         XCTAssertEqual(mc_setParameter(box.impl, 99_999, kAudioUnitScope_Global, 0, 1.0, 0),
                        kAudioUnitErr_InvalidParameter)
         XCTAssertEqual(mc_setParameter(box.impl, 3, kAudioUnitScope_Global, 0, .nan, 0),
@@ -343,35 +351,25 @@ final class MiniChimeraComponentTests: XCTestCase {
                        kAudioUnitErr_InvalidParameterValue)
     }
 
-    /// The dictionary parameter accepts the exact ARPABET dictionary only:
-    /// unsupported whole IDs, fractional and non-finite values are value
+    /// The removed pronunciation dictionary address (0x8002) is refused on
+    /// every surface: SetParameter is an unknown-parameter error, and
+    /// immediate or ramped ScheduleParameters events are unknown-parameter
     /// errors that queue nothing and change no state.
-    func testSetParameterDictionaryAcceptsOnlyARPABET() {
+    func testRemovedDictionaryParameterIsRefusedEverywhere() {
         XCTAssertEqual(initialize(), noErr)
-        for other: AudioUnitParameterValue in [0, 1, 75, 77, 100, 127, -1, 200] {
-            XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationDictionaryAddress,
-                                           kAudioUnitScope_Global, 0, other, 0),
-                           kAudioUnitErr_InvalidParameterValue,
-                           "dictionary \(other) must be refused")
+        let removed: AudioUnitParameterID = 0x8002
+        for value: AudioUnitParameterValue in [0, 1, 75, 76, 77, 100, 127, -1, 200, 76.5, .nan, .infinity] {
+            XCTAssertEqual(mc_setParameter(box.impl, removed, kAudioUnitScope_Global, 0, value, 0),
+                           kAudioUnitErr_InvalidParameter,
+                           "dictionary \(value) must be refused as unknown")
         }
-        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationDictionaryAddress,
-                                       kAudioUnitScope_Global, 0, 76.5, 0),
-                       kAudioUnitErr_InvalidParameterValue)
-        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationDictionaryAddress,
-                                       kAudioUnitScope_Global, 0, .nan, 0),
-                       kAudioUnitErr_InvalidParameterValue)
-        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationDictionaryAddress,
-                                       kAudioUnitScope_Global, 0, .infinity, 0),
-                       kAudioUnitErr_InvalidParameterValue)
-        // Nothing moved: still the exact ARPABET dictionary.
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress).value, 76)
 
-        // Ramped ScheduleParameters events on the dictionary are refused
-        // (a dictionary is not a modulation target).
+        // Ramped ScheduleParameters events on the removed address are
+        // refused before any scheduling.
         var events = [AudioUnitParameterEvent()]
         events[0].scope = kAudioUnitScope_Global
         events[0].element = 0
-        events[0].parameter = MiniChimeraParameterCatalog.pronunciationDictionaryAddress
+        events[0].parameter = removed
         events[0].eventType = .parameterEvent_Ramped
         events[0].eventValues.ramp.startBufferOffset = 0
         events[0].eventValues.ramp.durationInFrames = 32
@@ -379,23 +377,29 @@ final class MiniChimeraComponentTests: XCTestCase {
         events[0].eventValues.ramp.endValue = 76
         XCTAssertEqual(events.withUnsafeBytes { raw in
             mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
-        }, kAudioUnitErr_CannotDoInCurrentContext)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress).value, 76)
+        }, kAudioUnitErr_InvalidParameter)
 
-        // An immediate ScheduleParameters event with the exact value is
-        // accepted, an unsupported one refused.
+        // Immediate events are refused alike.
         events[0].eventType = .parameterEvent_Immediate
         events[0].eventValues.immediate.value = 76
         events[0].eventValues.immediate.bufferOffset = 0
         XCTAssertEqual(events.withUnsafeBytes { raw in
             mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
-        }, noErr)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress).value, 76)
-        events[0].eventValues.immediate.value = 75
-        XCTAssertEqual(events.withUnsafeBytes { raw in
-            mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
-        }, kAudioUnitErr_CannotDoInCurrentContext)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress).value, 76)
+        }, kAudioUnitErr_InvalidParameter)
+
+        // The address is absent from the parameter list, and nothing
+        // above disturbed the state.
+        var size: UInt32 = 0
+        XCTAssertEqual(mc_getPropertyInfo(box.impl, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0,
+                                          &size, nil), noErr)
+        let list = getPropertyBuffer(kAudioUnitProperty_ParameterList, scope: kAudioUnitScope_Global,
+                                     element: 0, size: Int(size))
+        let ids = list.bytes.withUnsafeBytes { raw in
+            Array(raw.bindMemory(to: AudioUnitParameterID.self))
+        }
+        XCTAssertEqual(ids.count, MiniChimeraParameterCatalog.definitions.count)
+        XCTAssertFalse(ids.contains(removed))
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 0)
     }
 
     // MARK: ScheduleParameters
@@ -577,13 +581,11 @@ final class MiniChimeraComponentTests: XCTestCase {
         let state = MiniChimeraSavedState(dictionary: dictionary)
         XCTAssertNotNil(state)
         XCTAssertEqual(state?.pronunciation, .aa)
-        XCTAssertEqual(state?.dictionary, 76)
-        XCTAssertEqual((dictionary["dictionary"] as? NSNumber)?.intValue, 76,
-                       "the full state carries the dictionary at the top level")
+        XCTAssertNil(dictionary["dictionary"], "the format carries no dictionary key")
         for (address, value) in MiniChimeraSavedState().values {
             XCTAssertEqual(state?.values[address], value, "address \(address)")
         }
-        XCTAssertEqual(dictionary["version"] as? Int, 1)
+        XCTAssertEqual(dictionary["version"] as? Int, 2)
     }
 
     func testPresentPresetGetAndFactoryPresets() {
@@ -663,6 +665,64 @@ final class MiniChimeraComponentTests: XCTestCase {
         var two: UInt32 = 2
         XCTAssertEqual(mc_setProperty(box.impl, kAudioUnitProperty_HostMIDIProtocol, kAudioUnitScope_Global, 0,
                                       &two, 4), kAudioUnitErr_InvalidPropertyValue)
+    }
+
+    /// kAudioUnitProperty_SupportsMPE: read-only UInt32 with the exact
+    /// value 0 — this monophonic unit does not support MPE, and the
+    /// explicit answer keeps hosts (Logic Pro) from enabling
+    /// MPE/MIDI Mono Mode UI on an ambiguous, unanswered property. The
+    /// property behaves like every other global scalar: wrong
+    /// scope/element are scope errors, an undersized buffer is a
+    /// value-size error, and a set is not writable.
+    func testSupportsMPEIsReadOnlyZero() {
+        // PropertyInfo: one UInt32, not writable, global scope only.
+        var size: UInt32 = 0
+        var writable = DarwinBoolean(true)
+        XCTAssertEqual(mc_getPropertyInfo(box.impl, kAudioUnitProperty_SupportsMPE,
+                                          kAudioUnitScope_Global, 0, &size, &writable), noErr)
+        XCTAssertEqual(size, UInt32(MemoryLayout<UInt32>.size))
+        XCTAssertFalse(writable.boolValue)
+        XCTAssertEqual(mc_getPropertyInfo(box.impl, kAudioUnitProperty_SupportsMPE,
+                                          kAudioUnitScope_Output, 0, &size, nil),
+                       kAudioUnitErr_InvalidScope)
+        XCTAssertEqual(mc_getPropertyInfo(box.impl, kAudioUnitProperty_SupportsMPE,
+                                          kAudioUnitScope_Global, 1, &size, nil),
+                       kAudioUnitErr_InvalidScope)
+
+        // Get: exactly 0 on the global element.
+        let result = getPropertyBuffer(kAudioUnitProperty_SupportsMPE, scope: kAudioUnitScope_Global,
+                                       element: 0, size: MemoryLayout<UInt32>.size)
+        XCTAssertEqual(result.status, noErr)
+        XCTAssertEqual(result.bytes.count, MemoryLayout<UInt32>.size)
+        XCTAssertEqual(result.bytes.withUnsafeBytes { $0.load(as: UInt32.self) }, 0,
+                       "the unit does not support MPE")
+
+        // Wrong scope/element are refused like the other global scalars.
+        var scratch: UInt32 = 99
+        XCTAssertEqual(withUnsafeMutableBytes(of: &scratch) { raw in
+            var ioSize = UInt32(MemoryLayout<UInt32>.size)
+            return mc_getProperty(box.impl, kAudioUnitProperty_SupportsMPE, kAudioUnitScope_Output, 0,
+                                  raw.baseAddress, &ioSize)
+        }, kAudioUnitErr_InvalidScope)
+        XCTAssertEqual(withUnsafeMutableBytes(of: &scratch) { raw in
+            var ioSize = UInt32(MemoryLayout<UInt32>.size)
+            return mc_getProperty(box.impl, kAudioUnitProperty_SupportsMPE, kAudioUnitScope_Global, 1,
+                                  raw.baseAddress, &ioSize)
+        }, kAudioUnitErr_InvalidScope)
+
+        // An undersized buffer is a value-size error, like the others.
+        XCTAssertEqual(withUnsafeMutableBytes(of: &scratch) { raw in
+            var ioSize = UInt32(2)
+            return mc_getProperty(box.impl, kAudioUnitProperty_SupportsMPE, kAudioUnitScope_Global, 0,
+                                  raw.baseAddress, &ioSize)
+        }, kAudioUnitErr_InvalidPropertyValue)
+
+        // Set: read-only metadata, refused as not writable.
+        var zero: UInt32 = 0
+        XCTAssertEqual(withUnsafeBytes(of: zero) { raw in
+            mc_setProperty(box.impl, kAudioUnitProperty_SupportsMPE, kAudioUnitScope_Global, 0,
+                           raw.baseAddress, UInt32(MemoryLayout<UInt32>.size))
+        }, kAudioUnitErr_PropertyNotWritable)
     }
 
     func testUnknownPropertyIsRefused() {

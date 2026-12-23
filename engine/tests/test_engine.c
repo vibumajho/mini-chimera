@@ -27,6 +27,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* ch_phoneme.c's expansion-set accessors (see their comment there): declared here,
+ * not in ch_phoneme.h, because the catalog scenario below derives the canonical
+ * catalog's expected entry set from the actual calibrated tables plus this set —
+ * so a supported form cannot be silently omitted from the catalog. */
+uint32_t ch_phoneme_expand_count(void);
+const char *ch_phoneme_expand_ipa(uint32_t index);
+
 #define MAX_FRAMES 60000
 
 static float g_buf[MAX_FRAMES];
@@ -1750,6 +1757,380 @@ static void scenario_phoneme_info(void)
     CHECK(chimera_phoneme_info("\xc9\x91", NULL) == CHIMERA_ERR_INVALID);
 }
 
+/* 1489 checks — the canonical 99-entry phoneme catalog (chimera_phoneme_*): the
+ * exact shared table (IPA / X-SAMPA / base ARPAbet / the original one-letter
+ * ARPAbet byte / the canonical phoneme ID per index, transcribed independently
+ * of the engine's copy), every column unique and every X-SAMPA pure printable
+ * ASCII, the entry set DERIVED from the actual male consonant/vowel/expand
+ * tables (a bijection: the catalog can neither omit a supported form nor carry
+ * a junk entry), the resolver agreeing with the ARPAbet column row-for-row (no
+ * second inventory), the reverse lookups (canonical IPA, base ARPAbet spelling,
+ * one-letter ARPAbet byte, canonical phoneme ID and the two stressed remaps),
+ * the NRPN dictionary constants pinned (73: the payload is the canonical index
+ * itself, 7-bit; 76: the payload is the one-letter byte — the canonical-ID
+ * column is AU/internal identity only and never a wire value), and the old
+ * ARPAbet wrappers matching the first 39 entries exactly — with every
+ * out-of-range index and every unknown byte, text or ID rejected. No engine
+ * instance; runs in milliseconds. */
+static void scenario_catalog99(void)
+{
+    /* the shared canonical order/mapping (engine/include/chimera.h's catalog
+     * section), kept independent of the engine's own table */
+    static const struct {
+        const char *ipa, *xsampa, *arpabet;   /* arpabet: 0 for an IPA-only form */
+        int32_t value;   /* the original one-letter ARPAbet byte, or -1 for 39..98 */
+        int32_t id;      /* the canonical phoneme ID (positive: IPA number;
+                          * negative: an unnumbered composite — never on the wire) */
+    } CANON[] = {
+        {"\xc9\x91", "A", "AA", 'a', 305},   /* ɑ */
+        {"\xc3\xa6", "{", "AE", '@', 325},   /* æ */
+        {"\xca\x8c", "V", "AH", 'A', 314},   /* ʌ */
+        {"\xc9\x94", "O", "AO", 'c', 306},   /* ɔ */
+        {"a\xca\x8a", "aU", "AW", 'W', -2},   /* aʊ */
+        {"a\xc9\xaa", "aI", "AY", 'Y', -1},   /* aɪ */
+        {"\xc9\x9b", "E", "EH", 'E', 303},   /* ɛ */
+        {"\xc9\x9d", "3`", "ER", 'R', -6},   /* ɝ */
+        {"e\xc9\xaa", "eI", "EY", 'e', -4},   /* eɪ */
+        {"\xc9\xaa", "I", "IH", 'I', 319},   /* ɪ */
+        {"i", "i", "IY", 'i', 301},
+        {"o\xca\x8a", "oU", "OW", 'o', -5},   /* oʊ */
+        {"\xc9\x94\xc9\xaa", "OI", "OY", 'O', -3},   /* ɔɪ */
+        {"\xca\x8a", "U", "UH", 'U', 321},   /* ʊ */
+        {"u", "u", "UW", 'u', 308},
+        {"b", "b", "B", 'b', 102},
+        {"t\xca\x83", "tS", "CH", 'C', -103},   /* tʃ */
+        {"d", "d", "D", 'd', 104},
+        {"\xc3\xb0", "D", "DH", 'D', 131},   /* ð */
+        {"f", "f", "F", 'f', 128},
+        {"g", "g", "G", 'g', 110},
+        {"h", "h", "HH", 'h', 146},
+        {"d\xca\x92", "dZ", "JH", 'J', -104},   /* dʒ */
+        {"k", "k", "K", 'k', 109},
+        {"l", "l", "L", 'l', 155},
+        {"m", "m", "M", 'm', 114},
+        {"n", "n", "N", 'n', 116},
+        {"\xc5\x8b", "N", "NG", 'G', 119},   /* ŋ */
+        {"p", "p", "P", 'p', 101},
+        {"\xc9\xb9", "r\\", "R", 'r', 151},   /* ɹ */
+        {"s", "s", "S", 's', 132},
+        {"\xca\x83", "S", "SH", 'S', 134},   /* ʃ */
+        {"t", "t", "T", 't', 103},
+        {"\xce\xb8", "T", "TH", 'T', 130},   /* θ */
+        {"v", "v", "V", 'v', 129},
+        {"w", "w", "W", 'w', 170},
+        {"j", "j", "Y", 'y', 153},
+        {"z", "z", "Z", 'z', 133},
+        {"\xca\x92", "Z", "ZH", 'Z', 135},   /* ʒ */
+        {"\xca\x88", "t`", 0, -1, 105},   /* ʈ */
+        {"\xc9\x96", "d`", 0, -1, 106},   /* ɖ */
+        {"c", "c", 0, -1, 107},
+        {"\xc9\x9f", "J\\", 0, -1, 108},   /* ɟ */
+        {"q", "q", 0, -1, 111},
+        {"\xc9\xa2", "G\\", 0, -1, 112},   /* ɢ */
+        {"\xca\x94", "?", 0, -1, 113},   /* ʔ */
+        {"\xc9\xb1", "F", 0, -1, 115},   /* ɱ */
+        {"\xc9\xb3", "n`", 0, -1, 117},   /* ɳ */
+        {"\xc9\xb2", "J", 0, -1, 118},   /* ɲ */
+        {"\xc9\xb4", "N\\", 0, -1, 120},   /* ɴ */
+        {"\xc9\xb8", "p\\", 0, -1, 126},   /* ɸ */
+        {"\xce\xb2", "B", 0, -1, 127},   /* β */
+        {"\xca\x82", "s`", 0, -1, 136},   /* ʂ */
+        {"\xca\x90", "z`", 0, -1, 137},   /* ʐ */
+        {"\xc3\xa7", "C", 0, -1, 138},   /* ç */
+        {"\xca\x9d", "j\\", 0, -1, 139},   /* ʝ */
+        {"x", "x", 0, -1, 140},
+        {"\xc9\xa3", "G", 0, -1, 141},   /* ɣ */
+        {"\xcf\x87", "X", 0, -1, 142},   /* χ */
+        {"\xca\x81", "R", 0, -1, 143},   /* ʁ */
+        {"\xc4\xa7", "X\\", 0, -1, 144},   /* ħ */
+        {"\xca\x95", "?\\", 0, -1, 145},   /* ʕ */
+        {"\xc9\xa6", "h\\", 0, -1, 147},   /* ɦ */
+        {"\xc9\xac", "K", 0, -1, 148},   /* ɬ */
+        {"\xc9\xae", "K\\", 0, -1, 149},   /* ɮ */
+        {"ts", "ts", 0, -1, -101},
+        {"dz", "dz", 0, -1, -102},
+        {"\xc9\x95", "s\\", 0, -1, 182},   /* ɕ */
+        {"\xca\x91", "z\\", 0, -1, 183},   /* ʑ */
+        {"t\xc9\x95", "ts\\", 0, -1, -105},   /* tɕ */
+        {"d\xca\x91", "dz\\", 0, -1, -106},   /* dʑ */
+        {"t\xca\x82", "ts`", 0, -1, -107},   /* tʂ */
+        {"d\xca\x90", "dz`", 0, -1, -108},   /* dʐ */
+        {"pf", "pf", 0, -1, -109},
+        {"\xca\x8b", "P", 0, -1, 150},   /* ʋ */
+        {"\xc9\xbb", "r\\`", 0, -1, 152},   /* ɻ */
+        {"\xc9\xa5", "H", 0, -1, 171},   /* ɥ */
+        {"\xc9\xb0", "M\\", 0, -1, 154},   /* ɰ */
+        {"\xc9\xab", "5", 0, -1, 209},   /* ɫ */
+        {"\xc9\xad", "l`", 0, -1, 156},   /* ɭ */
+        {"\xca\x8e", "L", 0, -1, 157},   /* ʎ */
+        {"\xc9\xbe", "4", 0, -1, 124},   /* ɾ */
+        {"\xc9\xbd", "r`", 0, -1, 125},   /* ɽ */
+        {"r", "r", 0, -1, 122},
+        {"\xca\x80", "R\\", 0, -1, 123},   /* ʀ */
+        {"\xca\x99", "B\\", 0, -1, 121},   /* ʙ */
+        {"a", "a", 0, -1, 304},
+        {"e", "e", 0, -1, 302},
+        {"o", "o", 0, -1, 307},
+        {"y", "y", 0, -1, 309},
+        {"\xc3\xb8", "2", 0, -1, 310},   /* ø */
+        {"\xc5\x93", "9", 0, -1, 311},   /* œ */
+        {"\xc9\x90", "6", 0, -1, 324},   /* ɐ */
+        {"\xc9\x92", "Q", 0, -1, 313},   /* ɒ */
+        {"\xc9\x99", "@", 0, -1, 322},   /* ə */
+        {"\xc9\xa4", "7", 0, -1, 315},   /* ɤ */
+        {"\xc9\xa8", "1", 0, -1, 317},   /* ɨ */
+        {"\xc9\xaf", "M", 0, -1, 316},   /* ɯ */
+        {"\xc9\x9a", "@`", 0, -1, 327},   /* ɚ */
+    };
+    const ch_phon_tab_t *tab = ch_phoneme_tab(0);
+    uint8_t seen[99] = {0};
+    uint32_t n, i, j, k, e;
+    int32_t idx;
+    int dup;
+
+    n = chimera_phoneme_count();
+    CHECK(n == 99);
+    CHECK(n == (uint32_t)(tab->n_phon + tab->n_vow) + ch_phoneme_expand_count());
+    /* the pronunciation NRPN's dictionary selectors, pinned (the IPA dictionary
+     * carries the canonical index itself — so it must fit the 7-bit payload) */
+    CHECK(CHIMERA_NRPN_DICTIONARY_IPA == 73);
+    CHECK(CHIMERA_NRPN_DICTIONARY_ARPABET == 76);
+    CHECK(n - 1 <= 127);
+    /* every entry: the exact shared row, accepted by the resolver, reversible by
+     * symbol, by its one-letter ARPAbet byte and by its canonical ID (8 checks
+     * per entry, uniformly) */
+    for (i = 0; i < n; i++) {
+        const char *ipa = chimera_phoneme_ipa(i);
+        const char *xs = chimera_phoneme_xsampa(i);
+        const char *arpa = chimera_phoneme_arpabet(i);
+        CHECK(ipa != NULL && strcmp(ipa, CANON[i].ipa) == 0);
+        CHECK(xs != NULL && strcmp(xs, CANON[i].xsampa) == 0);
+        CHECK(ipa[0] != '\0' && xs[0] != '\0');
+        if (CANON[i].arpabet)
+            CHECK(arpa != NULL && strcmp(arpa, CANON[i].arpabet) == 0);
+        else
+            CHECK(arpa == NULL);   /* the IPA-only forms carry no ARPAbet spelling */
+        CHECK(chimera_phoneme_arpabet_value(i) == CANON[i].value);
+        CHECK(chimera_phoneme_id(i) == CANON[i].id);
+        CHECK(chimera_phoneme_index(CANON[i].ipa) == (int32_t)i);
+        CHECK(chimera_phoneme_valid(CANON[i].ipa) == 1);
+    }
+    /* the whole columns: unique IPAs, unique X-SAMPAs, X-SAMPA pure
+     * printable ASCII (raylib's default font), the ARPAbet column uppercase
+     * ASCII and exactly the first 39 rows */
+    dup = 0;
+    for (i = 0; i < n; i++)
+        for (j = i + 1; j < n; j++)
+            if (strcmp(CANON[i].ipa, CANON[j].ipa) == 0)
+                dup = 1;
+    CHECK(dup == 0);   /* (the pinned table is unique; the engine's copy matched it) */
+    {
+        int dupx = 0, dupa = 0, bad_ascii = 0, bad_arpa = 0, extra_arpa = 0;
+        for (i = 0; i < n; i++) {
+            const char *xs = chimera_phoneme_xsampa(i);
+            const char *arpa = chimera_phoneme_arpabet(i);
+            for (j = 0; xs[j]; j++)
+                if (xs[j] < 0x20 || xs[j] > 0x7e)
+                    bad_ascii = 1;
+            for (j = 0; j < i; j++)
+                if (strcmp(xs, chimera_phoneme_xsampa(j)) == 0)
+                    dupx = 1;
+            if (i < 39) {
+                if (!arpa)
+                    bad_arpa = 1;
+                else
+                    for (j = 0; arpa[j]; j++)
+                        if (arpa[j] < 'A' || arpa[j] > 'Z')
+                            bad_arpa = 1;
+                for (j = 0; j < i; j++)
+                    if (strcmp(arpa, chimera_phoneme_arpabet(j)) == 0)
+                        dupa = 1;
+            } else if (arpa != NULL) {
+                extra_arpa = 1;
+            }
+        }
+        CHECK(dupx == 0);
+        CHECK(bad_ascii == 0);
+        CHECK(bad_arpa == 0 && dupa == 0);
+        CHECK(extra_arpa == 0);
+    }
+    /* the entry set, DERIVED from the actual male tables: every consonant row,
+     * every vowel row and every expansion form appears in the catalog exactly
+     * once, and nothing else does (99 sources, 99 entries, seen[] the bijection) */
+    for (k = 0; k < (uint32_t)tab->n_phon; k++) {
+        idx = chimera_phoneme_index(tab->phon[k].ipa);
+        CHECK(idx >= 0 && idx < (int32_t)n);
+        CHECK(strcmp(chimera_phoneme_ipa((uint32_t)idx), tab->phon[k].ipa) == 0);
+        seen[idx] = 1;
+    }
+    for (k = 0; k < (uint32_t)tab->n_vow; k++) {
+        idx = chimera_phoneme_index(tab->vow[k].ipa);
+        CHECK(idx >= 0 && idx < (int32_t)n);
+        CHECK(strcmp(chimera_phoneme_ipa((uint32_t)idx), tab->vow[k].ipa) == 0);
+        seen[idx] = 1;
+    }
+    for (e = 0; e < ch_phoneme_expand_count(); e++) {
+        idx = chimera_phoneme_index(ch_phoneme_expand_ipa(e));
+        CHECK(idx >= 0 && idx < (int32_t)n);
+        CHECK(strcmp(chimera_phoneme_ipa((uint32_t)idx), ch_phoneme_expand_ipa(e)) == 0);
+        seen[idx] = 1;
+    }
+    for (i = 0; i < n; i++)
+        CHECK(seen[i] == 1);
+    /* the resolver agrees with the ARPAbet column row-for-row (resolving the
+     * spelling and the canonical IPA yields the same calibrated rows) */
+    for (i = 0; i < 39; i++) {
+        ch_phoneme_ref_t ra, rb;
+        CHECK(chimera_phoneme_arpabet(i) != NULL);
+        CHECK(ch_phoneme_resolve(tab, chimera_phoneme_arpabet(i), &ra) == 1 && ra.valid);
+        CHECK(ch_phoneme_resolve(tab, chimera_phoneme_ipa(i), &rb) == 1 && rb.valid);
+        CHECK(ra.def == rb.def && ra.vow == rb.vow && ra.vow2 == rb.vow2);
+    }
+    /* the old wrappers are exactly the catalog's first 39 entries */
+    CHECK(chimera_arpabet_count() == 39);
+    CHECK(strcmp(chimera_arpabet_symbol(0), "AA") == 0);
+    CHECK(strcmp(chimera_arpabet_symbol(38), "ZH") == 0);
+    CHECK(chimera_arpabet_symbol(39) == NULL);
+    for (i = 0; i < 39; i++)
+        CHECK(strcmp(chimera_arpabet_symbol(i), chimera_phoneme_arpabet(i)) == 0);
+    /* the original case-sensitive one-letter ARPAbet table and its exact
+     * reverse (the ARPABET dictionary's NRPN payload): every byte round-trips
+     * to its canonical index — a duplicated byte could not satisfy both this
+     * and the per-entry pins above */
+    for (i = 0; i < 39; i++)
+        CHECK(chimera_phoneme_index_for_arpabet_value((uint32_t)CANON[i].value) == (int32_t)i);
+    /* the canonical-ID column: its own nonzero/unique/reverse contract, kept
+     * separate from the NRPN wire values above (the IDs never travel the
+     * pronunciation NRPN; the dictionary payloads stay index/byte) */
+    {
+        int zero_id = 0, dup_id = 0;
+        for (i = 0; i < n; i++) {
+            if (CANON[i].id == 0)
+                zero_id = 1;   /* 0 is the "invalid" ID: no valid row carries it */
+            for (j = 0; j < i; j++)
+                if (CANON[i].id == CANON[j].id)
+                    dup_id = 1;
+        }
+        CHECK(zero_id == 0);
+        CHECK(dup_id == 0);
+        /* every ID round-trips to its canonical index (a duplicated ID could not
+         * satisfy both this and the per-entry pins above) */
+        for (i = 0; i < n; i++)
+            CHECK(chimera_phoneme_index_for_id(CANON[i].id) == (int32_t)i);
+    }
+    /* stressed spellings resolve to their rows (never to a label): the resolver's
+     * two remaps, pinned by the shared order */
+    CHECK(chimera_phoneme_index("AH0") == 94);   /* schwa "ə" */
+    CHECK(chimera_phoneme_index("ER0") == 98);   /* r-coloured schwa "ɚ" */
+    CHECK(chimera_phoneme_index("AY1") == 5);
+    CHECK(chimera_phoneme_index("AH2") == 2);
+    CHECK(chimera_phoneme_index("AH") == 2);
+    CHECK(chimera_phoneme_index("ER") == 7);
+    CHECK(chimera_phoneme_index("AA") == 0);
+    CHECK(chimera_phoneme_index("ZH") == 38);
+    /* unknown text: -1, never a wrapped index */
+    CHECK(chimera_phoneme_index(NULL) == -1);
+    CHECK(chimera_phoneme_index("") == -1);
+    CHECK(chimera_phoneme_index("zz") == -1);
+    CHECK(chimera_phoneme_index("QQ") == -1);
+    CHECK(chimera_phoneme_index("aa") == -1);   /* spellings are case-exact */
+    CHECK(chimera_phoneme_index("a1") == -1);
+    CHECK(chimera_phoneme_index("ts1") == -1);  /* a digit on a non-ARPAbet name */
+    CHECK(chimera_phoneme_index("aaaaaaaaaaaaaaaa") == -1);   /* 16 chars: too long */
+    /* out-of-range indices: NULL strings, -1 values */
+    CHECK(chimera_phoneme_ipa(n) == NULL);
+    CHECK(chimera_phoneme_ipa(n + 7) == NULL);
+    CHECK(chimera_phoneme_ipa(UINT32_MAX) == NULL);
+    CHECK(chimera_phoneme_xsampa(n) == NULL);
+    CHECK(chimera_phoneme_xsampa(n + 7) == NULL);
+    CHECK(chimera_phoneme_xsampa(UINT32_MAX) == NULL);
+    CHECK(chimera_phoneme_arpabet(n) == NULL);
+    CHECK(chimera_phoneme_arpabet(n + 7) == NULL);
+    CHECK(chimera_phoneme_arpabet(UINT32_MAX) == NULL);
+    CHECK(chimera_phoneme_arpabet_value(n) == -1);
+    CHECK(chimera_phoneme_arpabet_value(n + 7) == -1);
+    CHECK(chimera_phoneme_arpabet_value(UINT32_MAX) == -1);
+    CHECK(chimera_phoneme_id(n) == 0);
+    CHECK(chimera_phoneme_id(n + 7) == 0);
+    CHECK(chimera_phoneme_id(UINT32_MAX) == 0);
+    /* unknown one-letter bytes: -1 (the table is case-exact and 7-bit — 'q'/'Q'
+     * are unused, and everything past the 7-bit boundary is rejected) */
+    CHECK(chimera_phoneme_index_for_arpabet_value(0) == -1);
+    CHECK(chimera_phoneme_index_for_arpabet_value(1) == -1);
+    CHECK(chimera_phoneme_index_for_arpabet_value('q') == -1);
+    CHECK(chimera_phoneme_index_for_arpabet_value('Q') == -1);
+    CHECK(chimera_phoneme_index_for_arpabet_value(127) == -1);
+    CHECK(chimera_phoneme_index_for_arpabet_value(128) == -1);
+    CHECK(chimera_phoneme_index_for_arpabet_value(UINT32_MAX) == -1);
+    /* unknown canonical IDs: -1 — 0 itself ("invalid"), unused negatives on both
+     * sides of the two negative bands, unused positives across the ID ranges,
+     * and the int32 extremes */
+    CHECK(chimera_phoneme_index_for_id(0) == -1);
+    CHECK(chimera_phoneme_index_for_id(-7) == -1);
+    CHECK(chimera_phoneme_index_for_id(-100) == -1);
+    CHECK(chimera_phoneme_index_for_id(-110) == -1);
+    CHECK(chimera_phoneme_index_for_id(100) == -1);
+    CHECK(chimera_phoneme_index_for_id(158) == -1);
+    CHECK(chimera_phoneme_index_for_id(210) == -1);
+    CHECK(chimera_phoneme_index_for_id(300) == -1);
+    CHECK(chimera_phoneme_index_for_id(312) == -1);
+    CHECK(chimera_phoneme_index_for_id(326) == -1);
+    CHECK(chimera_phoneme_index_for_id(328) == -1);
+    CHECK(chimera_phoneme_index_for_id(INT32_MAX) == -1);
+    CHECK(chimera_phoneme_index_for_id(INT32_MIN) == -1);
+}
+
+/* 1207 checks — every canonical catalog entry plays: all 99 forms start through
+ * their exact catalog IPA, render finite bounded audio while open, carry valid
+ * metadata (every engine category reachable through the catalog alone), stop
+ * cleanly and leave a finite release tail; the two taps end intrinsically past
+ * their span. One instance, 99 x 1653 + 2 x 8820 frames — bounded well under the
+ * scenario budget (the per-manner audibility proofs live in `vowel`/`consonant`). */
+static void scenario_play99(void)
+{
+    Chimera *c = chimera_create();
+    ChimeraPhonemeInfo info;
+    int seen[CHIMERA_PHONEME_GLOTTAL + 1] = {0};
+    double hold_max = 0.0;
+    uint32_t n, i;
+    CHECK(c != NULL);
+    n = chimera_phoneme_count();
+    CHECK(n == 99);
+    for (i = 0; i < n; i++) {
+        const char *ipa = chimera_phoneme_ipa(i);
+        CHECK(ipa != NULL);
+        CHECK(chimera_start(c, ipa) == CHIMERA_OK);
+        CHECK(chimera_is_started(c) == 1);
+        CHECK(chimera_render(c, g_buf, 1102) == CHIMERA_OK);   /* 25 ms of hold */
+        CHECK(buf_all_finite(g_buf, 1102));
+        {
+            const double m = buf_max_abs(g_buf, 1102);
+            CHECK(m <= 1.05);
+            if (m > hold_max)
+                hold_max = m;
+        }
+        CHECK(chimera_phoneme_info(ipa, &info) == CHIMERA_OK);
+        CHECK(info.category >= 0 && info.category <= CHIMERA_PHONEME_GLOTTAL);
+        seen[info.category] = 1;
+        chimera_stop(c);
+        CHECK(chimera_is_started(c) == 0);
+        CHECK(chimera_render(c, g_buf, 551) == CHIMERA_OK);    /* the release tail */
+        CHECK(buf_all_finite(g_buf, 551));
+        CHECK(buf_max_abs(g_buf, 551) <= 1.05);
+    }
+    CHECK(hold_max > 1e-3);   /* the holds were not all silent */
+    /* the taps (canonical indices 81 "ɾ", 82 "ɽ") end intrinsically */
+    CHECK(chimera_start(c, "\xc9\xbe") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 8820) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 0);
+    CHECK(chimera_start(c, "\xc9\xbd") == CHIMERA_OK);
+    CHECK(chimera_render(c, g_buf, 8820) == CHIMERA_OK);
+    CHECK(chimera_is_started(c) == 0);
+    for (i = 0; i <= CHIMERA_PHONEME_GLOTTAL; i++)
+        CHECK(seen[i] == 1);
+    chimera_destroy(c);
+}
+
 /* 28 checks */
 static void scenario_determinism(void)
 {
@@ -1910,6 +2291,8 @@ static const struct {
     {"phoneme_sequencing", 130, scenario_phoneme_sequencing},
     {"catalog", 124, scenario_catalog},
     {"phoneme_info", 243, scenario_phoneme_info},
+    {"catalog99", 1489, scenario_catalog99},
+    {"play99", 1207, scenario_play99},
     {"determinism", 28, scenario_determinism},
     {"chunking", 8, scenario_chunking},
     {"head", 35, scenario_head},

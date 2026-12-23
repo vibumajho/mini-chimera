@@ -9,8 +9,12 @@
   `chimera_create` and `chimera_destroy`.
 - `engine/tests/test_engine.c` provides independent test scenarios.
 - `gui/src/ui.zig` contains the host-independent controls and renderer.
-  `gui/src/main.zig` is the standalone shell and owns the raylib window,
-  input, queued audio stream, and direct engine host callbacks.
+- `gui/src/main.zig` is the standalone shell and owns the raylib window,
+  input, queued audio stream, direct engine host callbacks, and the
+  standalone-only virtual-MIDI feature. Its protocol, voicing, and bounded
+  queue live in `gui/src/virtual_midi.c`; the CoreMIDI endpoint lifecycle is
+  in `gui/src/virtual_midi_coremidi.c`; main-thread glue is in
+  `gui/src/virtual_midi.zig`. None of these objects links into the AU UI.
 - `gui/src/api.zig` exports the shared UI through
   `SwiftPackages/MiniChimera/Sources/ChimeraUI/include/ChimeraUI.h`. The `plugin-ui` build step creates
   `zig-out/lib/libChimeraUI.a` for the Audio Unit component; its custom
@@ -45,9 +49,23 @@ installed as `zig-out/bin/mini-chimera` by `just build`.
 The fixed 640×400 window uses a compact head card and plugin-style controls.
 The green current-phoneme button is the hold-to-sound control: press it and
 release anywhere to stop. Its category appears inside the button. The adjacent
-**SELECT** button opens a two-pane selector that organizes the engine's 39 base
-ARPAbet symbols by category and keeps longer lists scrollable. Direct IPA
-remains available through the engine API rather than a GUI text field.
+**SELECT** button opens a selector whose top-level dictionary strip sits above
+the category and phoneme panes. The IPA dictionary offers all 99 simple and
+composite phonemes as ASCII X-SAMPA; the ARPAbet dictionary offers the 39 base
+ARPAbet symbols with X-SAMPA secondary. Manner categories filter only the
+active dictionary. Both dictionaries select canonical IPA through the same
+host callback, and no IPA font is loaded. Overlapped background controls are
+input-masked while a popup owns that area, so clicking the dictionary strip
+cannot also trigger a background transport control. The catalog and exchange mapping are
+described in [`pronunciation-protocol.md`](pronunciation-protocol.md).
+
+The left column places pitch between the body controls and pronunciation: a
+54 px note button, a 4 px gap, and a 92 px exact-Hz field at y332, followed by
+the 40 px green phoneme/SELECT row at y356. The pitch popup opens upward.
+The right column places the category tabs and slider grid first (ending at
+y326), then leaves a clear gap before the standalone's **VIRTUAL MIDI** toggle
+and status panel at y374. That area is hidden in the AU. The audio-off warning
+uses the gap instead of overlapping another control.
 
 Choose a musical note directly from the pitch popup, or double-click the Hz
 value to enter an exact frequency. Off-note frequencies show the nearest note
@@ -75,14 +93,41 @@ sub-buffers holds 2048 frames, and every refill writes exactly 2048 frames.
 Raylib zero-fills the unused remainder of a partial sub-buffer update, so this
 size equality is required to avoid periodic silence during playback.
 
+## Standalone virtual MIDI
+
+Virtual MIDI is **off by default** and belongs only to the standalone program;
+the AU does not create an endpoint. Use the standalone window's **VIRTUAL
+MIDI** toggle; its status line shows `OFF`, `UNAVAILABLE`, or the enabled
+endpoint name. The window title remains constant. Names include the process
+ID, so multiple standalone instances can publish independent destinations
+simultaneously.
+
+The endpoint is a CoreMIDI destination through which a DAW sends MIDI 1 note,
+control-change, and pitch-bend messages. The read callback only assembles and
+enqueues complete messages into a bounded preallocated SPSC queue. The GUI
+thread drains that queue and alone calls the engine. Pronunciation uses the
+signed-14-bit NRPN exchange in
+[`pronunciation-protocol.md`](pronunciation-protocol.md). Note handling keeps
+per-channel key, sustain, and bend state with global last-note priority.
+Turning the endpoint off resets the decoders and note state and releases a
+MIDI-owned voice instead of leaving it stuck. Mouse preview temporarily takes
+the engine while preserving the MIDI key stack; a MIDI note-on cancels that
+preview, and a genuine preview release resumes the held key or stops. A stale
+mouse release cannot stop a MIDI-owned voice.
+
+`just test-virtual-midi` builds the platform-free test executable once and
+runs its independent protocol, parser, queue, and voicing scenarios through
+`Scripts/run_tests.py`. It does not require a MIDI device.
+
 ## Scope and current model
 
 The PoC uses CHIMERA's literal full-physics FDTD path with double-precision
-internal arithmetic at 44.1 kHz. Text handling, dictionaries, word/syllable
-planning, automatic phoneme lengths, songs, beatbox, animals, MIDI, FM-1
-waveguide/optimized backends, and firmware IO are deliberately excluded.
-Internal gestures still provide articulatory attacks, releases, diphthong
-transitions, taps, trills, and stop/affricate release behavior.
+internal arithmetic at 44.1 kHz. The engine remains IO-free: text handling,
+word/syllable planning, automatic phoneme lengths, songs, beatbox, animals,
+MIDI, FM-1 waveguide/optimized backends, and firmware IO are deliberately
+excluded from it. MIDI belongs to the standalone shell described above, not
+to synthesis. Internal gestures still provide articulatory attacks, releases,
+diphthong transitions, taps, trills, and stop/affricate release behavior.
 
 As approved for this first PoC, every body uses the generated male full-physics
 network topology. Anatomy, calibrated phoneme tables, body scale, default pitch,

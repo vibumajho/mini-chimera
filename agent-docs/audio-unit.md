@@ -35,12 +35,17 @@ The standalone UI remains independent and runs directly:
   rates use persistent streaming linear resampling. Output is stereo,
   non-interleaved Float32. Resampling adds at most about two engine samples of
   lookahead; direct 44.1 kHz rendering adds none.
-- The component exposes every synthesis parameter plus pronunciation, its
-  dictionary, and master gain (32 total). IDs and defaults come from
-  `MiniChimeraParameterCatalog`. Full-state restore validates the entire patch
-  before applying it and keeps notes, pedals, preview state, and resampler
-  phase out of saved state. Older states without a dictionary restore as
-  ARPABET; unsupported dictionary IDs are rejected rather than aliased.
+- The component exposes every synthesis parameter plus pronunciation and
+  master gain (31 total). IDs and defaults come from
+  `MiniChimeraParameterCatalog`. Pronunciation is indexed over all 99 catalog
+  entries and its native labels are `IPA (X-SAMPA)`. There is no pronunciation
+  dictionary parameter or mirror slot. `kAudioUnitProperty_SupportsMPE` is
+  explicitly read-only zero, so hosts do not replace the pronunciation labels
+  with their MIDI Mono Mode menu; parameter placement is not used as a
+  workaround. Full-state format version 2 validates the entire patch before
+  applying it and keeps notes, pedals, preview state, and resampler phase out
+  of saved state. Version 1 states are rejected; no backward-compatibility
+  path or dictionary state remains.
 - UI edits emit parameter-specific AU value-change and begin/end-gesture events,
   including discrete pronunciation selections. Ramped automation interpolates
   across blocks; engine parameters use a 32-frame control grid and master gain
@@ -57,12 +62,14 @@ The standalone UI remains independent and runs directly:
 
 ## MIDI and pronunciation
 
-The wire protocol is defined by the root `README.md` and implemented by
-`SwiftPackages/MiniChimera/Sources/ChimeraCore/NRPN.swift`. The exact 39-symbol, case-sensitive
-one-letter mapping is in `SwiftPackages/MiniChimera/Sources/ChimeraCore/Pronunciation.swift`; its
-historical one-letter ARPABET basis is documented at
-<https://en.wikipedia.org/wiki/ARPABET#Symbols>. No numeric phoneme IDs or
-multi-letter values are substituted on the wire.
+The implemented wire protocol and its canonical 99-entry catalog are described
+in [`pronunciation-protocol.md`](pronunciation-protocol.md). The Swift encoder
+and decoder are in
+`SwiftPackages/MiniChimera/Sources/ChimeraCore/NRPN.swift`; the mirrored IPA,
+X-SAMPA, ARPAbet, and signed-ID labels are in
+`SwiftPackages/MiniChimera/Sources/ChimeraCore/Pronunciation.swift`. The AU's
+former dictionary parameter, dictionary mirror, and old one-letter exchange
+have been removed.
 
 Incoming NRPN changes pronunciation without being echoed. A selection made while
 a voice sounds transitions its articulation to the new phoneme at the event's
@@ -78,21 +85,29 @@ audio device in the component.
 
 ## Verification snapshot
 
-- `just run`: standalone startup and audio-stream initialization passed.
-- `just test`: 14/14 engine scenarios, 1056/1056 checks, 4.69 s wall time.
-- `just test-bridge`: 7/7 bridge scenarios, including concurrent queue and
-  snapshot checks, 0.01 s wall time.
-- `just test-swift`: 222/222 tests, including protocol, resampling, ramped
-  automation, parameter gestures, dictionary/state handling, mid-note phoneme
+- `just build` and `zig build plugin-ui` passed. No interactive startup or
+  listening test was performed in this round.
+- `just test`: 17/17 engine scenarios, 3882/3882 checks, 4.78 s wall time.
+  The exhaustive `catalog99` scenario took 0.00 s and `play99` took
+  3.75 s; every scenario stayed below the runner's 20 s timeout.
+- `just test-virtual-midi`: 11/11 standalone protocol/parser/queue/voicing
+  scenarios, 203/203 checks, 0.01 s wall time.
+- `just test-bridge`: 7/7 bridge scenarios, 248/248 checks, including
+  concurrent queue and snapshot checks, 0.01 s wall time.
+- `just test-swift`: 221/221 tests, including dictionary-based NRPN,
+  all-99-row C/Swift canonical-ID and wire-value checks, dictionary removal,
+  explicit non-MPE metadata, version-2 state, resampling, ramped automation,
+  parameter gestures, mid-note phoneme
   transitions, component callbacks, event-list MIDI, and two visible views
-  followed by a hidden stop check. The UI smoke scenario takes 0.486 s. The
-  SwiftPM package root is `SwiftPackages/MiniChimera/` (`swift test --package-path
-  SwiftPackages/MiniChimera`, native build system — the toolchain's default
-  swiftbuild system would hoist the manifest to a workspace root and build
-  there instead).
-- `just test-component-host`: 80/80 checks through the real built component and
-  Core Audio APIs, including NRPN input, audible notes, no MIDI echo, state
-  restore, and Cocoa UI discovery. No installation was needed.
+  followed by a hidden stop check. The final parallel validation group took
+  2.74 s wall time. The SwiftPM package root is `SwiftPackages/MiniChimera/`
+  (`swift test --package-path SwiftPackages/MiniChimera`, native build system
+  — the toolchain's default swiftbuild system would hoist the manifest to a
+  workspace root and build there instead).
+- `just test-component-host`: 87/87 checks through the real built component and
+  Core Audio APIs, including IPA and ARPAbet dictionary NRPN input, audible
+  notes, no MIDI echo, version-2 state restore, and Cocoa UI discovery. The host
+  scenario took 0.31 s. No installation was needed.
 - `just au`: production component build and ad-hoc signature verification
   passed. `just au-verify` passed. The Mach-O minimum is macOS 14.0 and the only
   exported component symbol is `_MiniChimeraComponentFactory`. The canonical

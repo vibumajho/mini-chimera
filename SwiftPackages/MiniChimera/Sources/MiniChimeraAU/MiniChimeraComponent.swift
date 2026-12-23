@@ -238,7 +238,15 @@ public final class MiniChimeraComponent: @unchecked Sendable {
              kAudioUnitProperty_FactoryPresets, kAudioUnitProperty_PresentPreset,
              kAudioUnitProperty_MIDIOutputCallbackInfo,
              kAudioUnitProperty_MIDIOutputEventListCallback,
-             kAudioUnitProperty_AudioUnitMIDIProtocol, kAudioUnitProperty_HostMIDIProtocol:
+             kAudioUnitProperty_AudioUnitMIDIProtocol, kAudioUnitProperty_HostMIDIProtocol,
+             kAudioUnitProperty_SupportsMPE:
+            // SupportsMPE is answered explicitly (read-only, 0) so hosts
+            // never treat this unit's MPE capability as ambiguous: Logic
+            // Pro enables its MIDI Mono Mode UI for instrument AUs that
+            // leave the property unanswered, and that menu displaced the
+            // pronunciation parameter's value labels. 0 states the truth
+            // — this monophonic unit does not support MPE; MIDI behavior
+            // itself is unchanged.
             guard global else { return kAudioUnitErr_InvalidScope }
         case kAudioUnitProperty_StreamFormat, kAudioUnitProperty_ShouldAllocateBuffer:
             guard scope == kAudioUnitScope_Output, element == 0 else { return kAudioUnitErr_InvalidScope }
@@ -313,6 +321,9 @@ public final class MiniChimeraComponent: @unchecked Sendable {
         case kAudioUnitProperty_HostMIDIProtocol:
             outDataSize?.pointee = UInt32(MemoryLayout<UInt32>.size)
             outWritable?.pointee = DarwinBoolean(true)
+        case kAudioUnitProperty_SupportsMPE:
+            outDataSize?.pointee = UInt32(MemoryLayout<UInt32>.size)
+            outWritable?.pointee = DarwinBoolean(false)
         default:
             return kAudioUnitErr_InvalidProperty
         }
@@ -437,6 +448,14 @@ public final class MiniChimeraComponent: @unchecked Sendable {
             guard scope == kAudioUnitScope_Global, element == 0 else { return kAudioUnitErr_InvalidScope }
             if let failure = require(MemoryLayout<UInt32>.size) { return failure }
             outData.assumingMemoryBound(to: UInt32.self).pointee = hostMIDIProtocol
+        case kAudioUnitProperty_SupportsMPE:
+            guard scope == kAudioUnitScope_Global, element == 0 else { return kAudioUnitErr_InvalidScope }
+            if let failure = require(MemoryLayout<UInt32>.size) { return failure }
+            // Read-only 0: this monophonic unit does not support MPE.
+            // The explicit answer keeps hosts (Logic Pro) from enabling
+            // MPE/MIDI Mono Mode UI on an unanswered property; nothing
+            // about the MIDI input handling changes.
+            outData.assumingMemoryBound(to: UInt32.self).pointee = 0
         default:
             return kAudioUnitErr_InvalidProperty
         }
@@ -569,7 +588,9 @@ public final class MiniChimeraComponent: @unchecked Sendable {
              kAudioUnitProperty_SupportedNumChannels, kAudioUnitProperty_ElementCount,
              kAudioUnitProperty_ParameterValueStrings, kAudioUnitProperty_CocoaUI,
              kAudioUnitProperty_FactoryPresets, kAudioUnitProperty_MIDIOutputCallbackInfo,
-             kAudioUnitProperty_AudioUnitMIDIProtocol:
+             kAudioUnitProperty_AudioUnitMIDIProtocol, kAudioUnitProperty_SupportsMPE:
+            // SupportsMPE is read-only metadata (the unit does not
+            // support MPE) — a set is a plain not-writable refusal.
             return kAudioUnitErr_PropertyNotWritable
 
         default:
@@ -593,8 +614,6 @@ public final class MiniChimeraComponent: @unchecked Sendable {
             outValue.pointee = AudioUnitParameterValue(engine.mirroredSelection().phonemeIndex)
         case MiniChimeraParameterCatalog.masterGainAddress:
             outValue.pointee = engine.mirroredSlot(ChimeraAudioMirrorSlot.gain)
-        case MiniChimeraParameterCatalog.pronunciationDictionaryAddress:
-            outValue.pointee = engine.mirroredSlot(ChimeraAudioMirrorSlot.dictionary)
         default:
             return kAudioUnitErr_InvalidParameter
         }
@@ -603,39 +622,29 @@ public final class MiniChimeraComponent: @unchecked Sendable {
 
     /// kAudioUnitSetParameterSelect: schedules the change through the
     /// engine's realtime ring, applying `inBufferOffsetInFrames` into the
-    /// next render call. Non-finite values and unknown addresses are
-    /// refused; finite out-of-range values clamp to the definition's
-    /// range (the accepted target is what the mirror shows). The
-    /// pronunciation address takes an exact raw index and the dictionary
-    /// address the exact supported dictionary byte: a fractional,
-    /// out-of-range or unsupported value is a parameter-value error
-    /// before the ring (the engine's own schedule validation repeats the
-    /// exact checks).
+    /// next render call. Unknown addresses are refused before any value
+    /// validation (the removed dictionary address 0x8002 included —
+    /// consistent with scheduleParameters); a non-finite value for a
+    /// valid address is a value error. Finite out-of-range values clamp
+    /// to the definition's range (the accepted target is what the mirror
+    /// shows). The pronunciation address takes an exact raw catalog
+    /// index: a fractional or out-of-range value is a parameter-value
+    /// error before the ring (the engine's own schedule validation
+    /// repeats the exact checks).
     func setParameter(id: AudioUnitParameterID, scope: AudioUnitScope, element: AudioUnitElement,
                       value: AudioUnitParameterValue, bufferOffset: UInt32) -> OSStatus {
         guard scope == kAudioUnitScope_Global, element == 0 else { return kAudioUnitErr_InvalidScope }
-        guard value.isFinite else { return kAudioUnitErr_InvalidParameterValue }
         guard MiniChimeraParameterCatalog.definition(id: id) != nil else {
             return kAudioUnitErr_InvalidParameter
         }
-        // The pronunciation address takes an exact raw index: a fractional
-        // or out-of-range value is a parameter-value error before the
-        // ring (the engine's own schedule validation repeats the check).
+        guard value.isFinite else { return kAudioUnitErr_InvalidParameterValue }
+        // The pronunciation address takes an exact raw catalog index: a
+        // fractional or out-of-range value is a parameter-value error
+        // before the ring (the engine's own schedule validation repeats
+        // the check).
         if id == MiniChimeraParameterCatalog.pronunciationAddress {
             guard value >= 0, value <= MiniChimeraParameterCatalog.pronunciation.maxValue,
                   value.rounded(.towardZero) == value else {
-                return kAudioUnitErr_InvalidParameterValue
-            }
-        }
-        // The dictionary address takes the exact supported dictionary
-        // byte only: any other whole number is a value error as well —
-        // an unsupported dictionary is never treated as ARPABET, and the
-        // refusal queues nothing and changes no state.
-        if id == MiniChimeraParameterCatalog.pronunciationDictionaryAddress {
-            guard value >= MiniChimeraParameterCatalog.pronunciationDictionary.minValue,
-                  value <= MiniChimeraParameterCatalog.pronunciationDictionary.maxValue,
-                  value.rounded(.towardZero) == value,
-                  value == Float(MiniChimeraSavedState.supportedDictionary) else {
                 return kAudioUnitErr_InvalidParameterValue
             }
         }
@@ -656,9 +665,7 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     /// its end), continuing exactly across render blocks, with nothing
     /// mirrored before the ramp actually runs. A ramped event with a
     /// zero duration is an immediate set of `endValue` at
-    /// `startBufferOffset`. The dictionary address supports immediate
-    /// events only (the engine's exact-value validation applies); a
-    /// ramped dictionary event is refused.
+    /// `startBufferOffset`.
     func scheduleParameters(events: UnsafePointer<AudioUnitParameterEvent>, count: UInt32) -> OSStatus {
         guard count > 0 else { return noErr }
         for index in 0..<Int(count) {
@@ -1071,10 +1078,9 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     /// The current full state as seen by the engine's optimistic mirror.
     private func currentSavedState() -> MiniChimeraSavedState {
         var values: [UInt32: Float] = [:]
-        values.reserveCapacity(MiniChimeraParameterCatalog.definitions.count - 2)
+        values.reserveCapacity(MiniChimeraParameterCatalog.definitions.count - 1)
         for definition in MiniChimeraParameterCatalog.definitions
-        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress
-            && definition.id != MiniChimeraParameterCatalog.pronunciationDictionaryAddress {
+        where definition.id != MiniChimeraParameterCatalog.pronunciationAddress {
             let slot: UInt32 = definition.id == MiniChimeraParameterCatalog.masterGainAddress
                 ? ChimeraAudioMirrorSlot.gain
                 : definition.id
@@ -1082,26 +1088,18 @@ public final class MiniChimeraComponent: @unchecked Sendable {
         }
         let pronunciation = Pronunciation(
             rawValue: UInt8(truncatingIfNeeded: engine.mirroredSelection().phonemeIndex)) ?? .aa
-        let dictionary = UInt8(exactly: engine.mirroredSlot(ChimeraAudioMirrorSlot.dictionary))
-            ?? MiniChimeraSavedState.supportedDictionary
-        return MiniChimeraSavedState(values: values, pronunciation: pronunciation, dictionary: dictionary)
+        return MiniChimeraSavedState(values: values, pronunciation: pronunciation)
     }
 
     /// Applies a validated state through the optimistic schedule path:
-    /// every value, the pronunciation dictionary (before the phoneme, so
-    /// a future multi-dictionary selection always finds its dictionary in
-    /// place) and the pronunciation enqueue at block offset 0 without any
-    /// MIDI output; the mirror shows the accepted targets immediately.
+    /// every value and the pronunciation enqueue at block offset 0
+    /// without any MIDI output; the mirror shows the accepted targets
+    /// immediately.
     private func applySavedState(_ state: MiniChimeraSavedState) -> OSStatus {
         for (address, value) in state.values {
             guard engine.scheduleParameterEvent(address: AUParameterAddress(address), value: value, offsetSampleFrame: 0) else {
                 return kAudioUnitErr_CannotDoInCurrentContext
             }
-        }
-        guard engine.scheduleParameterEvent(address: AUParameterAddress(MiniChimeraParameterCatalog.pronunciationDictionaryAddress),
-                                            value: Float(state.dictionary),
-                                            offsetSampleFrame: 0) else {
-            return kAudioUnitErr_CannotDoInCurrentContext
         }
         guard engine.scheduleParameterEvent(address: AUParameterAddress(MiniChimeraParameterCatalog.pronunciationAddress),
                                            value: AudioUnitParameterValue(state.pronunciation.rawValue),
@@ -1220,16 +1218,18 @@ extension MiniChimeraComponent: MiniChimeraViewModel {
         Int32(engine.mirroredSelection().phonemeIndex)
     }
 
-    /// A UI selection: mirrored immediately and emitted as the six-message
-    /// pronunciation NRPN at the next render's block timestamp (channel 0).
-    /// Incoming NRPN and host parameter changes never emit. The selection
-    /// is one editing gesture, so the host automation sees it as a one-shot
-    /// begin / value / end triple for the pronunciation parameter — the
-    /// exact value event the host's Touch/Latch automation records, never
-    /// an AnyParameter broadcast.
+    /// A UI selection: the shared UI delivers the phoneme's canonical IPA
+    /// (NUL-terminated UTF-8 from the C host callback), resolved against
+    /// the catalog. The selection is mirrored immediately and emitted as
+    /// the six-message pronunciation NRPN at the next render's block
+    /// timestamp (channel 0). Incoming NRPN and host parameter changes
+    /// never emit. The selection is one editing gesture, so the host
+    /// automation sees it as a one-shot begin / value / end triple for
+    /// the pronunciation parameter — the exact value event the host's
+    /// Touch/Latch automation records, never an AnyParameter broadcast.
     @MainActor
     public func uiSelectPhoneme(_ symbol: String) {
-        guard let phoneme = Pronunciation(twoLetter: symbol) else { return }
+        guard let phoneme = Pronunciation(ipa: symbol) else { return }
         if engine.enqueueSelectedPhoneme(phoneme, emitMIDI: true, channel: 0) {
             let id = MiniChimeraParameterCatalog.pronunciationAddress
             notifyParameterEvent(type: Self.eventBeginParameterChangeGesture, id: id)
@@ -1238,10 +1238,12 @@ extension MiniChimeraComponent: MiniChimeraViewModel {
         }
     }
 
-    /// Hold-to-sound: 0 when the preview command was accepted.
+    /// Hold-to-sound: 0 when the preview command was accepted. The
+    /// symbol is the phoneme's canonical IPA, as delivered by the shared
+    /// UI.
     @MainActor
     public func uiStartPreview(_ symbol: String, _ hz: Float) -> Int32 {
-        guard let phoneme = Pronunciation(twoLetter: symbol),
+        guard let phoneme = Pronunciation(ipa: symbol),
               engine.enqueuePreviewStart(phoneme, hz: hz) else { return -1 }
         return 0
     }

@@ -130,12 +130,98 @@ int chimera_is_started(const Chimera *c);
 
 /* -------------------------------------------------------------------- catalog --- */
 
-/* The base ARPAbet symbols the resolver accepts (39), in a stable order (the resolver's
- * own table order, so a GUI can list them without duplicating the inventory). Read-only:
- * no allocation, no IO, no instance. Every returned symbol is non-NULL, nonempty,
- * unique, uppercase ASCII and passes chimera_phoneme_valid(); stress digits may be
- * appended by the caller ("AH0") and remain valid. IPA text input is unaffected.
- * Out-of-range indices return NULL. */
+/* The canonical 99-entry phoneme catalog: EVERY form the resolver accepts as one
+ * symbol — each calibrated consonant row, each calibrated vowel row (the simple
+ * forms), and each composite the resolver expands (the diphthongs "aɪ aʊ ɔɪ eɪ oʊ"
+ * and "ɚ" onto "ɝ") — in one stable order shared by the GUI and the AU host, so a
+ * selector can never drift from what chimera_start actually plays (no second
+ * inventory; the entries are validated against the tables by the engine tests).
+ *
+ * Order: indices 0..38 are the base-ARPAbet forms in the resolver's own ARPAbet table
+ * order (the exact entries the compatibility wrappers below read); 39..98 are the
+ * IPA-only forms, grouped as the IPA chart is (stops ʈ ɖ c ɟ q ɢ ʔ, nasals ɱ ɳ ɲ ɴ,
+ * fricatives ɸ β ʂ ʐ ç ʝ x ɣ χ ʁ ħ ʕ ɦ ɬ ɮ, affricates ts dz ɕ ʑ tɕ dʑ tʂ dʐ pf,
+ * approximants ʋ ɻ ɥ ɰ, laterals ɫ ɭ ʎ, taps/trills ɾ ɽ r ʀ ʙ, vowels a e o y ø œ
+ * ɐ ɒ ə ɤ ɨ ɯ, then "ɚ").
+ *
+ * Canonical IDs: every entry also carries a stable nonzero signed canonical ID
+ * (chimera_phoneme_id). Positive IDs are the entries' IPA numbers; the unnumbered
+ * composites use logical negatives (the diphthongs aɪ aʊ ɔɪ eɪ oʊ are -1..-5, the
+ * unnumbered rhotic ɝ is -6, the unnumbered affricates ts dz tʃ dʒ tɕ dʑ tʂ dʐ pf
+ * are -101..-109). This is pure canonical identity for AU/internal mapping tables:
+ * it is NOT a protocol mapping and never travels on the pronunciation NRPN wire,
+ * whose payloads stay exactly the canonical index (IPA dictionary) and the
+ * original one-letter ARPAbet byte (ARPABET dictionary) described below — the
+ * dictionary constants and payload semantics do not change with the IDs.
+ *
+ * Read-only: no allocation, no IO, no instance; every returned string is a stable
+ * static literal. Out-of-range indices return NULL (or the documented numeric
+ * sentinel: -1, except chimera_phoneme_id's 0, as documented below).
+ *
+ * Pronunciation NRPN exchange: the dictionary byte hosts transport alongside a
+ * selection is one of the two constants below. The IPA dictionary's payload is the
+ * canonical index itself (0..98, 7-bit, so nothing beyond catalog index/count is
+ * needed on that path); the ARPABET dictionary's payload is the original
+ * case-sensitive one-letter ARPAbet byte below. */
+
+/* The pronunciation NRPN's IPA dictionary selector: payload = canonical index
+ * 0..chimera_phoneme_count()-1. */
+#define CHIMERA_NRPN_DICTIONARY_IPA 73
+/* The pronunciation NRPN's ARPABET dictionary selector: payload = the original
+ * one-letter ARPAbet byte (chimera_phoneme_arpabet_value). */
+#define CHIMERA_NRPN_DICTIONARY_ARPABET 76
+
+/* The catalog's size (99). */
+uint32_t chimera_phoneme_count(void);
+/* The entry's canonical IPA symbol, UTF-8: the exact NUL-terminated string
+ * chimera_start/transition/phoneme_valid accept (a composite's parts resolve through
+ * the calibrated rows). Non-NULL, nonempty and unique per entry; NULL out of range. */
+const char *chimera_phoneme_ipa(uint32_t index);
+/* The entry's base ARPAbet spelling (uppercase ASCII, no stress digit), or NULL when
+ * the entry has none (the IPA-only forms 39..98). An ARPAbet dictionary is exactly the
+ * non-NULL rows (0..38); NULL also for out-of-range indices. */
+const char *chimera_phoneme_arpabet(uint32_t index);
+/* The entry's ASCII X-SAMPA spelling — the visible IPA representation for renderers
+ * without an IPA font (raylib's default font): pure printable ASCII, nonempty and
+ * unique per entry. NULL out of range. */
+const char *chimera_phoneme_xsampa(uint32_t index);
+/* The canonical index (0..98) of an accepted label: the entry's own IPA symbol or its
+ * base ARPAbet spelling (case-exact). Stressed spellings resolve to their base entry
+ * with the resolver's two remaps ("AH0" is the schwa "ə" row, "ER0" the r-coloured
+ * schwa "ɚ" row) — stress digits never label a catalog row. -1 for NULL, empty,
+ * over-long or unknown text. Read-only: no allocation, no IO, no instance. */
+int32_t chimera_phoneme_index(const char *ipa_or_base_arpabet);
+/* The entry's ORIGINAL case-sensitive one-letter ARPAbet byte (the historical
+ * table, in canonical order 0..38: 'a' '@' 'A' 'c' 'W' 'Y' 'E' 'R' 'e' 'I' 'i' 'o'
+ * 'O' 'U' 'u' then 'b' 'C' 'd' 'D' 'f' 'g' 'h' 'J' 'k' 'l' 'm' 'n' 'G' 'p' 'r' 's'
+ * 'S' 't' 'T' 'v' 'w' 'y' 'z' 'Z' — all 7-bit ASCII, distinct, byte-exact), or -1
+ * when the entry has none (the IPA-only forms 39..98) or the index is out of
+ * range. Read-only: no allocation, no IO, no instance. */
+int32_t chimera_phoneme_arpabet_value(uint32_t index);
+/* The canonical index of a one-letter ARPAbet byte — the exact inverse of
+ * chimera_phoneme_arpabet_value — or -1 when no entry carries it (any value
+ * outside the one-letter table, including everything above the 7-bit range). */
+int32_t chimera_phoneme_index_for_arpabet_value(uint32_t value);
+/* The entry's canonical phoneme ID (see the catalog section above): a stable
+ * nonzero signed identity, unique per entry. Positive IDs are IPA numbers; the
+ * unnumbered composites carry logical negatives (diphthongs -1..-5, ɝ -6,
+ * affricates -101..-109). Canonical identity only — never a protocol value and
+ * never on the NRPN wire (those payloads are the canonical index and the
+ * one-letter ARPAbet byte, unchanged). 0 ONLY for an out-of-range index; no
+ * valid entry has ID 0. Read-only: no allocation, no IO, no instance. */
+int32_t chimera_phoneme_id(uint32_t index);
+/* The canonical index carrying the given ID — the exact inverse of
+ * chimera_phoneme_id — or -1 when no entry carries it (including 0, the
+ * "invalid" ID). Read-only: no allocation, no IO, no instance. */
+int32_t chimera_phoneme_index_for_id(int32_t id);
+
+/* Compatibility view of the canonical catalog's first 39 entries (the base-ARPAbet
+ * forms): the count and symbols in the same stable order, so a GUI can list them
+ * without duplicating the inventory; chimera_arpabet_symbol(i) is exactly
+ * chimera_phoneme_arpabet(i) for i < 39. Read-only: no allocation, no IO, no
+ * instance. Every returned symbol is non-NULL, nonempty, unique, uppercase ASCII and
+ * passes chimera_phoneme_valid(); stress digits may be appended by the caller ("AH0")
+ * and remain valid. IPA text input is unaffected. Out-of-range indices return NULL. */
 uint32_t chimera_arpabet_count(void);
 const char *chimera_arpabet_symbol(uint32_t index);
 

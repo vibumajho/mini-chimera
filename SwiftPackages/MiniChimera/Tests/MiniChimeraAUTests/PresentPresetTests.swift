@@ -166,68 +166,30 @@ final class PresentPresetTests: XCTestCase {
         XCTAssertEqual(presentPreset().name, "Default")
     }
 
-    /// The present-preset comparison includes the pronunciation dictionary:
-    /// the only accepted value IS the default, so setting it never turns
-    /// the patch Custom, and a full-state restore carries it.
-    func testDictionaryParameterParticipatesInThePresetComparison() {
+    /// A saved state written in the old format version (the 39-entry
+    /// catalog with a separate "dictionary" key) is refused wholesale
+    /// and changes nothing.
+    func testClassInfoOldFormatStateIsRefused() {
         XCTAssertEqual(initialize(), noErr)
-        // The exact supported value equals the default: still Default.
-        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationDictionaryAddress,
-                                       kAudioUnitScope_Global, 0, 76, 0), noErr)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress), 76)
-        XCTAssertEqual(presentPreset().number, 0)
-        XCTAssertEqual(presentPreset().name, "Default")
-
-        // A deviation elsewhere still reports Custom; restoring the preset
-        // brings the dictionary (and everything else) back.
-        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
-                                       kAudioUnitScope_Global, 0, 5, 0), noErr)
-        XCTAssertEqual(presentPreset().number, -1)
-        XCTAssertEqual(setPreset(number: 0), noErr)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress), 76,
-                       "the preset restored the dictionary default")
-        XCTAssertEqual(presentPreset().number, 0)
-    }
-
-    /// A saved state from before the dictionary parameter existed (no
-    /// "dictionary" key) restores as the ARPABET dictionary and stays
-    /// Default; a state carrying an unsupported dictionary is refused and
-    /// changes nothing.
-    func testClassInfoDictionaryOldAndUnsupportedStates() {
-        XCTAssertEqual(initialize(), noErr)
-        // An old state without the key.
         let old = MiniChimeraSavedState().dictionaryRepresentation().mutableCopy() as! NSMutableDictionary
-        old.removeObject(forKey: "dictionary")
+        old["version"] = NSNumber(value: 1)
+        old["dictionary"] = NSNumber(value: 76)
         var oldPointer = Unmanaged.passUnretained(old).toOpaque()
         XCTAssertEqual(withUnsafePointer(to: &oldPointer) { raw in
             mc_setProperty(box.impl, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0,
                            UnsafeRawPointer(raw), UInt32(MemoryLayout<UnsafeRawPointer>.size))
-        }, noErr)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress), 76,
-                       "the missing key defaulted to the ARPABET dictionary")
-        XCTAssertEqual(presentPreset().number, 0)
-
-        // An unsupported dictionary is rejected wholesale.
-        let unsupported = MiniChimeraSavedState().dictionaryRepresentation().mutableCopy() as! NSMutableDictionary
-        unsupported["dictionary"] = NSNumber(value: 75)
-        var unsupportedPointer = Unmanaged.passUnretained(unsupported).toOpaque()
-        XCTAssertEqual(withUnsafePointer(to: &unsupportedPointer) { raw in
-            mc_setProperty(box.impl, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0,
-                           UnsafeRawPointer(raw), UInt32(MemoryLayout<UnsafeRawPointer>.size))
         }, kAudioUnitErr_InvalidPropertyValue)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress), 76,
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress), 0,
                        "a rejected state changed nothing")
         XCTAssertEqual(presentPreset().number, 0)
 
-        // A state with the supported dictionary restores it.
-        let supported = MiniChimeraSavedState().dictionaryRepresentation().mutableCopy() as! NSMutableDictionary
-        supported["dictionary"] = NSNumber(value: 76)
-        var supportedPointer = Unmanaged.passUnretained(supported).toOpaque()
-        XCTAssertEqual(withUnsafePointer(to: &supportedPointer) { raw in
+        // The current format's own state still round-trips Default.
+        let current = MiniChimeraSavedState().dictionaryRepresentation()
+        var currentPointer = Unmanaged.passUnretained(current).toOpaque()
+        XCTAssertEqual(withUnsafePointer(to: &currentPointer) { raw in
             mc_setProperty(box.impl, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0,
                            UnsafeRawPointer(raw), UInt32(MemoryLayout<UnsafeRawPointer>.size))
         }, noErr)
-        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationDictionaryAddress), 76)
         XCTAssertEqual(presentPreset().number, 0)
         XCTAssertEqual(presentPreset().name, "Default")
     }
@@ -246,7 +208,7 @@ final class PresentPresetTests: XCTestCase {
         XCTAssertEqual(presentPreset().name, "Custom")
 
         // A UI phoneme selection deviates too (the pronunciation moved).
-        component.uiSelectPhoneme("SH")
+        component.uiSelectPhoneme("ʃ")
         XCTAssertEqual(presentPreset().number, -1)
     }
 
@@ -256,8 +218,8 @@ final class PresentPresetTests: XCTestCase {
     func testIncomingNrpnChangeBecomesCustom() {
         XCTAssertEqual(initialize(), noErr)
         XCTAssertEqual(presentPreset().number, 0, "still Default before the render")
-        guard let sh = Pronunciation(twoLetter: "SH") else {
-            return XCTFail("SH is a catalog symbol")
+        guard let sh = Pronunciation(ipa: "ʃ") else {
+            return XCTFail("ʃ is a catalog symbol")
         }
         let words = PronunciationNRPN.messages(for: sh, channel: 0).map {
             ump1(status: $0.status, data1: $0.controller, data2: $0.value)

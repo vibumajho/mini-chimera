@@ -5,15 +5,22 @@
 //! for the Audio Unit host static library (gui/src/api.zig over this file;
 //! the public C surface is Sources/ChimeraUI/include/ChimeraUI.h).
 //!
-//! A compact head card on the left (title, clipped aspect-preserving head
-//! view, body select, hold-to-sound). The right side carries the transport
-//! row (phoneme: a non-editable display plus a two-pane ARPAbet selector —
-//! engine categories filtering the catalog; pitch: note list + exact Hz),
-//! the VOICE/TONGUE/MOUTH category tabs and a two-column slider grid for
-//! the active category. raylib provides the drawing; the embedding app owns
-//! the window, the frame cadence and the mouse/keyboard IO (the standalone
-//! main through raylib's own window and audio, the AU host through the
-//! platform exports in plugin/raylib/rcore_auhost.c).
+//! A compact left column: the head card (title, clipped aspect-preserving
+//! head view), the gender/age XY pad with its inline readouts, the pitch
+//! row (PITCH: note button + list popup opening upward; HZ: exact value)
+//! at y322..354 and the pronunciation row (press-and-hold-to-sound +
+//! SELECT) at y356..396. The phoneme selector is a popup: a TOP-LEVEL
+//! dictionary strip, IPA (X-SAMPA) / ARPABET, above the two manner-category
+//! panes, the engine categories filtering the ACTIVE dictionary's entries.
+//! The right column runs top to bottom: the VOICE/TONGUE/MOUTH category
+//! tabs (y20..44), the two-column slider grid for the active category
+//! (y52..326), a deliberate empty gap, and the standalone-only virtual-MIDI
+//! toggle and its status panel in a bottom transport row (y374..396).
+//! raylib provides the
+//! drawing; the embedding app owns the window, the frame cadence and the
+//! mouse/keyboard IO (the standalone main through raylib's own window and
+//! audio, the AU host through the platform exports in plugin/raylib/
+//! rcore_auhost.c).
 //!
 //! The UI never touches an engine instance directly: everything
 //! instance-scoped flows through the MCUIHost callbacks (parameter
@@ -21,10 +28,29 @@
 //! is-started, head build, parameter gesture brackets), so the plugin's
 //! render-thread-owned engine is only ever driven by its host. Only the
 //! engine's instance-free catalog
-//! and metadata functions are called directly (chimera_arpabet_*,
+//! and metadata functions are called directly (chimera_phoneme_count/ipa/
+//! arpabet/xsampa/index — the canonical 99-entry catalog — plus
 //! chimera_phoneme_valid/info/category_name, chimera_parameter_name/unit/
-//! range); the embedding process must link them (the standalone links the
-//! engine, the AU links the engine).
+//! range); the embedding process
+//! must link them (the standalone links the engine, the AU links the
+//! engine).
+//!
+//! Phoneme selection is dictionary-agnostic on the wire: whichever
+//! dictionary displayed the pick, MCUIHost select_phoneme/start_preview
+//! always receive the entry's canonical IPA (the exact string
+//! chimera_start accepts), and get_phoneme mirrors the canonical catalog
+//! index 0..chimera_phoneme_count()-1. raylib's default font has no IPA
+//! glyphs and no font is loaded, so every visible IPA representation is
+//! the entry's ASCII X-SAMPA (the IPA dictionary is labelled
+//! "IPA (X-SAMPA)"; the ARPABET dictionary shows the base spelling with
+//! the X-SAMPA always visible beside it).
+//!
+//! The layout is shared by both hosts; only the virtual-MIDI control's
+//! VISIBILITY is standalone-only: hidden until the standalone main reveals
+//! it through setVirtualMidiStatus (the AU host never calls, so its
+//! bottom-right slot simply stays blank). The toggle shows the endpoint's
+//! ACTUAL state and its click only records a one-shot request
+//! (takeVirtualMidiToggle) for main to apply and report back.
 //!
 //! Every frame starts with a host-state sync (syncFromHost below): the
 //! view's mirrors follow host automation and incoming pronunciation NRPNs
@@ -46,8 +72,9 @@
 //!   - chimera_get/set_parameter, chimera_set_body_mix, chimera_set/get_
 //!     pitch, chimera_start/stop, chimera_is_started, chimera_build_head
 //!     (instance functions — reachable only through MCUIHost)
-//!   - chimera_phoneme_valid/info/category_name and
-//!     chimera_arpabet_count/symbol (instance-free, direct)
+//!   - the canonical 99-entry phoneme catalog — chimera_phoneme_count/ipa/
+//!     arpabet/xsampa/index (instance-free, direct) — and
+//!     chimera_phoneme_valid/info/category_name (instance-free, direct)
 
 const std = @import("std");
 
@@ -96,11 +123,26 @@ const phoneme_cap = 64;
 /// Precise-Hz text buffer capacity ("1234.56" and friends).
 const hz_cap = 32;
 
-/// ARPAbet selector: compile-time capacity headroom over the engine catalog
-/// and the ';'-joined option-string buffer. Init fails cleanly when the
-/// catalog exceeds either.
+/// Phoneme selector: compile-time capacity headroom over the engine's
+/// canonical 99-entry catalog (chimera_phoneme_count) and the ';'-joined
+/// option-string buffer (the longest filtered list: one dictionary's every
+/// row, label included — init fails cleanly when the catalog exceeds
+/// either, and it proves each dictionary's full joined list fits before
+/// the first frame).
 const selector_max_symbols = 128;
-const selector_text_cap = 1024;
+const selector_text_cap = 2048;
+
+/// The dictionary strip's ';'-joined label buffer ("IPA (X-SAMPA);ARPABET";
+/// room for later dictionaries).
+const dict_text_cap = 96;
+
+/// One popup row label buffer (the longest: an ARPAbet row, "AAA [xsampa]").
+const row_label_cap = 24;
+
+/// Standalone virtual-MIDI status capacity (NUL included): "OFF",
+/// "UNAVAILABLE" or an endpoint name (longer names truncate). 47 chars at
+/// font 12 fit the 308px status panel beside the toggle.
+const vm_status_cap = 48;
 
 /// Pitch dropdown: musical notes C2..C5. Default A2 (~110 Hz, male modal
 /// register). MIDI note n sounds at 440 * 2^((n-69)/12) Hz.
@@ -299,6 +341,83 @@ comptime {
     }
 }
 
+// ----------------------------------------------------- phoneme dictionaries
+
+/// One canonical catalog entry, loaded once at init from the engine's
+/// instance-free catalog API (chimera_phoneme_*): the strings are the
+/// engine's own stable static literals, so the UI holds no second inventory
+/// to drift. `ipa` is what the host receives; the display forms are ASCII.
+const Entry = struct {
+    ipa: []const u8, // canonical UTF-8 IPA (NUL-terminated engine string)
+    xsampa: []const u8, // ASCII X-SAMPA (raylib's default font)
+    arpabet: ?[]const u8, // base ARPAbet spelling; null for an IPA-only entry
+};
+
+/// The out-of-range fallback (never drawn with real data: entry_count is
+/// validated at init and every index is range-checked before use).
+const empty_entry = Entry{ .ipa = "", .xsampa = "", .arpabet = null };
+
+/// How one dictionary renders a catalog entry (the popup row label and the
+/// current-phoneme button): a display lens over the SAME canonical
+/// selection — a pick always sends the entry's canonical IPA through
+/// MCUIHost, never the lens's label.
+const DictLens = enum {
+    /// "IPA (X-SAMPA)": every catalog entry, shown by its ASCII X-SAMPA
+    /// (raylib's default font has no IPA glyphs; no font is loaded).
+    ipa,
+    /// "ARPABET": only the entries with a base ARPAbet spelling (39);
+    /// ARPAbet primary, X-SAMPA always visible as the secondary.
+    arpabet,
+};
+
+/// One dictionary descriptor. The dictionaries are data — a later one is a
+/// row here plus (only if it needs a new label style) a DictLens case; the
+/// category filter logic never changes.
+const DictDef = struct {
+    label: []const u8, // the strip toggle's text (printable ASCII)
+    lens: DictLens,
+};
+
+/// The dictionaries, in strip order. The IPA dictionary carries all 99
+/// entries; the ARPABET dictionary shows the 39 with a base spelling.
+const dicts = [_]DictDef{
+    .{ .label = "IPA (X-SAMPA)", .lens = .ipa },
+    .{ .label = "ARPABET", .lens = .arpabet },
+};
+
+comptime {
+    // The strip is drawn with raylib's default font: labels stay printable
+    // ASCII, nonempty, and inside the strip's joined buffer.
+    var joined = 0;
+    for (dicts) |d| {
+        if (d.label.len == 0) @compileError("a dictionary label must not be empty");
+        for (d.label) |ch| {
+            if (ch < 0x20 or ch > 0x7e) @compileError("dictionary labels must be printable ASCII");
+        }
+        joined += d.label.len + 1;
+    }
+    if (joined >= dict_text_cap) @compileError("the dictionary labels exceed dict_text_cap");
+}
+
+/// Which catalog entries one dictionary shows (kept in canonical order).
+fn dictIncludes(lens: DictLens, entry: Entry) bool {
+    return switch (lens) {
+        .ipa => true,
+        .arpabet => entry.arpabet != null,
+    };
+}
+
+/// One dictionary row's list label: the primary display spelling, with the
+/// X-SAMPA kept visible for the ARPAbet lens (a uniform-font list row
+/// cannot shrink a secondary, so it rides along in brackets). Writes into
+/// buf and returns the written slice (empty on overflow — callers skip).
+fn dictRowLabel(buf: []u8, lens: DictLens, entry: Entry) []const u8 {
+    return switch (lens) {
+        .ipa => std.fmt.bufPrint(buf, "{s}", .{entry.xsampa}) catch buf[0..0],
+        .arpabet => std.fmt.bufPrint(buf, "{s} [{s}]", .{ entry.arpabet.?, entry.xsampa }) catch buf[0..0],
+    };
+}
+
 // ---------------------------------------------------------------------- app
 
 /// A function's C-side truthiness: returns bool for bool, `!= 0` for ints,
@@ -428,7 +547,7 @@ fn valueIdEq(a: ValueId, b: ValueId) bool {
 const ValueDrag = enum { none, pitch, parameter };
 
 /// The single open popup, if any.
-const Popup = enum { none, arpabet, pitch };
+const Popup = enum { none, phoneme, pitch };
 
 /// One UI view: all control/interaction state (the C-side opaque MCUI).
 /// Everything instance-scoped runs through `host`; raylib window, frame
@@ -444,10 +563,21 @@ pub const App = struct {
     phoneme_buf: [phoneme_cap:0]u8 = @splat(0),
     phoneme_valid: bool = false,
 
-    // ARPAbet list (engine catalog)
-    selector_text: [selector_text_cap:0]u8 = @splat(0),
-    selector_count: usize = 0,
-    selector_index: c_int = 0,
+    // The engine's canonical 99-entry phoneme catalog, loaded once (the
+    // entry strings are the engine's own static literals), the per-
+    // dictionary member lists (canonical order, filtered by membership) and
+    // the strip's ';'-joined labels. Fixed buffers; init fails cleanly on a
+    // contract violation or an oversized catalog/label.
+    entries: [selector_max_symbols]Entry = @splat(empty_entry),
+    entry_count: usize = 0,
+    dict_entries: [dicts.len][selector_max_symbols]usize = @splat(@splat(0)),
+    dict_counts: [dicts.len]usize = @splat(0),
+    dict_text: [dict_text_cap:0]u8 = @splat(0),
+    /// The active dictionary (index into `dicts`, the strip's order): a
+    /// top-level choice, never a peer of the manner categories.
+    dict_index: c_int = 0,
+    /// The selection: canonical catalog index 0..chimera_phoneme_count()-1.
+    phoneme_index: c_int = 0,
 
     // pitch note list + precise-Hz field
     pitch_text: [224:0]u8 = @splat(0),
@@ -459,9 +589,10 @@ pub const App = struct {
     hz_buf: [hz_cap:0]u8 = @splat(0),
     hz_valid: bool = true,
 
-    // phoneme two-pane popup: category filter (left) -> filtered symbols
-    // (right). filter_map keeps each shown symbol's GLOBAL catalog index so
-    // a pick starts exactly the chosen symbol.
+    // phoneme popup: dictionary strip (above), category filter (left) ->
+    // the active dictionary's filtered entries (right). filter_map keeps
+    // each shown row's GLOBAL canonical catalog index so a pick always
+    // selects exactly the chosen phoneme.
     category_text: [256:0]u8 = @splat(0), // "ALL;<engine category names>"
     phoneme_filter: c_int = 0, // 0 = ALL, 1..10 = engine category value + 1
     phoneme_filter_scroll: c_int = 0,
@@ -471,10 +602,10 @@ pub const App = struct {
     filter_pick_index: c_int = -1,
     filter_pick_scroll: c_int = 0,
     phoneme_cat_label: [24:0]u8 = @splat(0), // current phoneme's category
-    /// Set when a host-side phoneme change was adopted while the ARPAbet
-    /// popup was open (the popup's filtered panes are browsing state and are
-    /// not touched then): the filter rebuild is deferred to the first frame
-    /// the popup is closed again.
+    /// Set when a host-side phoneme change was adopted while the phoneme
+    /// popup was open (the popup's strip and panes are browsing state and
+    /// are not touched then): the filter rebuild is deferred to the first
+    /// frame the popup is closed again.
     filter_stale: bool = false,
 
     // gender/age live in params (owned by the XY pad + its inline readouts;
@@ -535,6 +666,23 @@ pub const App = struct {
     /// is up.
     audio_ok: bool = true,
 
+    /// Standalone-only virtual-MIDI control visibility (the toggle and its
+    /// status panel in the right column's bottom transport row). Hidden
+    /// until the standalone main reveals it through setVirtualMidiStatus;
+    /// the AU host
+    /// never calls, so its slot stays blank — every other part of the layout
+    /// is shared. `vm_enabled` is the endpoint's ACTUAL state: the toggle
+    /// visual always starts from it, and a click only records the one-shot
+    /// `vm_toggle` request for main to apply and report back — the stored
+    /// state (and so the visual) never optimistically flips, so the control
+    /// cannot drift from reality. The status line is App-owned NUL-
+    /// terminated storage; setVirtualMidiStatus copies into it, nothing
+    /// borrowed survives the call.
+    vm_visible: bool = false,
+    vm_enabled: bool = false,
+    vm_toggle: bool = false,
+    vm_status: [vm_status_cap:0]u8 = @splat(0),
+
     /// ';'-joined pitch note names, built once (C2..C5).
     fn initPitchText(self: *App) void {
         var len: usize = 0;
@@ -587,69 +735,134 @@ pub const App = struct {
         self.labelNote(hz);
     }
 
-    /// Load the engine's ARPAbet catalog into the ';'-joined option string
-    /// once, find the entry matching the default phoneme ("AA") instead of
-    /// assuming index 0, and select it. Returns false on a clean contract
-    /// failure (empty/oversized catalog, NULL or oversized symbol). The
-    /// buffer is stable for raygui's splitter across frames. (The catalog is
-    /// instance-free engine metadata; direct call.)
-    fn initSelector(self: *App) bool {
-        const count: usize = @intCast(c.chimera_arpabet_count());
+    /// Load the engine's canonical phoneme catalog (chimera_phoneme_count/
+    /// ipa/xsampa/arpabet — instance-free engine metadata, direct call) into
+    /// the fixed entries, build every dictionary's member list (proving each
+    /// dictionary's FULL joined label list fits, so no runtime rebuild can
+    /// truncate), join the strip labels, and select the default phoneme
+    /// ("AA") wherever the catalog keeps it. Returns false on a clean
+    /// contract failure (empty/oversized catalog, NULL/empty/oversized or
+    /// non-ASCII display text, a label or list over its fixed capacity). The
+    /// buffers are stable for raygui's splitters across frames.
+    fn initCatalog(self: *App) bool {
+        const count: usize = @intCast(c.chimera_phoneme_count());
         if (count == 0) {
-            std.debug.print("ARPAbet catalog is empty\n", .{});
+            std.debug.print("phoneme catalog is empty\n", .{});
             return false;
         }
         if (count > selector_max_symbols) {
-            std.debug.print("ARPAbet catalog ({d}) exceeds the selector capacity ({d})\n", .{ count, selector_max_symbols });
+            std.debug.print("phoneme catalog ({d}) exceeds the selector capacity ({d})\n", .{ count, selector_max_symbols });
             return false;
         }
-        var len: usize = 0;
-        var default_index: usize = 0;
-        var default_found = false;
         for (0..count) |i| {
-            const sym_ptr = c.chimera_arpabet_symbol(@intCast(i));
-            if (sym_ptr == null) {
-                std.debug.print("ARPAbet symbol {d} is NULL\n", .{i});
+            const ipa_ptr = c.chimera_phoneme_ipa(@intCast(i));
+            const xs_ptr = c.chimera_phoneme_xsampa(@intCast(i));
+            const arpa_ptr = c.chimera_phoneme_arpabet(@intCast(i));
+            if (ipa_ptr == null or xs_ptr == null) {
+                std.debug.print("phoneme catalog entry {d} is missing its IPA or X-SAMPA\n", .{i});
                 return false;
             }
-            const sym = std.mem.span(@as([*:0]const u8, @ptrCast(sym_ptr)));
-            if (sym.len == 0 or sym.len >= phoneme_cap) {
-                std.debug.print("ARPAbet symbol {d} does not fit the phoneme buffer\n", .{i});
+            const ipa = std.mem.span(@as([*:0]const u8, @ptrCast(ipa_ptr)));
+            const xs = std.mem.span(@as([*:0]const u8, @ptrCast(xs_ptr)));
+            const arpa: ?[]const u8 = if (arpa_ptr == null)
+                null
+            else
+                std.mem.span(@as([*:0]const u8, @ptrCast(arpa_ptr)));
+            if (ipa.len == 0 or ipa.len >= phoneme_cap or xs.len == 0) {
+                std.debug.print("phoneme catalog entry {d} does not fit the phoneme buffer\n", .{i});
                 return false;
             }
-            if (len + sym.len + 1 >= selector_text_cap) {
-                std.debug.print("ARPAbet catalog exceeds the option-string capacity ({d})\n", .{selector_text_cap});
+            // raylib's default font draws printable ASCII only: refuse a
+            // catalog whose display forms would need a font (IPA itself is
+            // never drawn, only sent to the host/engine).
+            for (xs) |ch| {
+                if (ch < 0x20 or ch > 0x7e) {
+                    std.debug.print("phoneme catalog entry {d}'s X-SAMPA is not printable ASCII\n", .{i});
+                    return false;
+                }
+            }
+            if (arpa) |a| {
+                if (a.len == 0) {
+                    std.debug.print("phoneme catalog entry {d} has an empty ARPAbet spelling\n", .{i});
+                    return false;
+                }
+                for (a) |ch| {
+                    if (ch < 'A' or ch > 'Z') {
+                        std.debug.print("phoneme catalog entry {d}'s ARPAbet is not uppercase ASCII\n", .{i});
+                        return false;
+                    }
+                }
+            }
+            // The catalog's own contract: every entry's canonical IPA is
+            // accepted by the resolver (the engine tests prove it for the
+            // real catalog; refuse one that drifts).
+            if (!asBool(c.chimera_phoneme_valid(ipa.ptr))) {
+                std.debug.print("phoneme catalog entry {d}'s IPA is not accepted by the resolver\n", .{i});
                 return false;
             }
-            if (!default_found and std.mem.eql(u8, sym, "AA")) {
-                default_index = i;
-                default_found = true;
-            }
-            @memcpy(self.selector_text[len .. len + sym.len], sym);
-            len += sym.len;
-            self.selector_text[len] = ';';
-            len += 1;
+            self.entries[i] = .{ .ipa = ipa, .xsampa = xs, .arpabet = arpa };
         }
-        self.selector_text[len - 1] = 0; // last separator becomes the terminator
-        self.selector_count = count;
-        self.selector_index = @intCast(default_index);
+        self.entry_count = count;
+        // the dictionaries' member lists, in canonical order — and the
+        // worst-case proof: each dictionary's whole joined label list must
+        // fit the pane buffer before the first frame
+        for (dicts, 0..) |d, di| {
+            var label_buf: [row_label_cap]u8 = undefined;
+            var n: usize = 0;
+            var len: usize = 0;
+            for (0..count) |i| {
+                if (!dictIncludes(d.lens, self.entries[i])) continue;
+                const label = dictRowLabel(&label_buf, d.lens, self.entries[i]);
+                if (label.len == 0 or len + label.len + 1 >= selector_text_cap or n >= selector_max_symbols) {
+                    std.debug.print("dictionary {d}'s list exceeds a fixed capacity\n", .{di});
+                    return false;
+                }
+                self.dict_entries[di][n] = i;
+                n += 1;
+                len += label.len + 1;
+            }
+            self.dict_counts[di] = n;
+        }
+        // the strip's ';'-joined labels (capacity proven at comptime)
+        var dlen: usize = 0;
+        for (dicts) |d| {
+            @memcpy(self.dict_text[dlen .. dlen + d.label.len], d.label);
+            dlen += d.label.len;
+            self.dict_text[dlen] = ';';
+            dlen += 1;
+        }
+        self.dict_text[dlen - 1] = 0; // last separator becomes the terminator
+        // the default phoneme ("AA"), wherever the catalog keeps it
+        const def = c.chimera_phoneme_index("AA");
+        self.phoneme_index = if (def >= 0) def else 0;
         return true;
     }
 
-    /// An ARPAbet list pick: copy the selected catalog symbol into the
-    /// bounded NUL-terminated phoneme buffer, refresh validity, and tell the
-    /// host which symbol is now selected (the plugin host emits the
-    /// pronunciation NRPN; the standalone no-ops). No allocation.
-    fn applySelectorPick(self: *App) void {
-        const idx: usize = @intCast(self.selector_index);
-        if (idx >= self.selector_count) return;
-        const sym_ptr = c.chimera_arpabet_symbol(@intCast(idx));
-        if (sym_ptr == null) return;
-        const sym = std.mem.span(@as([*:0]const u8, @ptrCast(sym_ptr)));
-        const n = @min(sym.len, phoneme_cap - 1);
-        @memcpy(self.phoneme_buf[0..n], sym[0..n]);
+    /// Point the bounded NUL-terminated phoneme buffer at the selected
+    /// entry's canonical IPA (what the host receives on select/preview),
+    /// refresh validity and the category label. No host call, no allocation.
+    fn loadSelectedPhoneme(self: *App) void {
+        const idx: usize = @intCast(@max(self.phoneme_index, 0));
+        if (idx >= self.entry_count) return;
+        const ipa = self.entries[idx].ipa;
+        const n = @min(ipa.len, phoneme_cap - 1);
+        @memcpy(self.phoneme_buf[0..n], ipa[0..n]);
         self.phoneme_buf[n] = 0;
         self.phoneme_valid = asBool(c.chimera_phoneme_valid(&self.phoneme_buf));
+        self.refreshPhonemeCategory();
+    }
+
+    /// A phoneme list pick: the caller has set phoneme_index to the picked
+    /// canonical catalog index; adopt it into the buffer and tell the host
+    /// which canonical IPA is now selected (the plugin host emits the
+    /// pronunciation NRPN; the standalone records its mirror). Which
+    /// dictionary displayed the pick is irrelevant on the wire. No
+    /// allocation.
+    fn applyPhonemePick(self: *App) void {
+        const idx: usize = @intCast(@max(self.phoneme_index, 0));
+        if (idx >= self.entry_count) return;
+        self.loadSelectedPhoneme();
+        if (!self.phoneme_valid) return;
         self.host.select_phoneme(self.host.context, &self.phoneme_buf);
     }
 
@@ -677,43 +890,59 @@ pub const App = struct {
         self.phoneme_cat_label[n] = 0;
     }
 
-    /// Rebuild the right pane's filtered symbol list: the catalog symbols
-    /// whose engine category matches the filter (0 = ALL), keeping each
-    /// shown symbol's GLOBAL catalog index in filter_map so a pick always
-    /// starts exactly the chosen symbol. Runs on init and category change
-    /// only; fixed buffers, no allocation.
+    /// Rebuild the right pane's filtered list for the ACTIVE dictionary: the
+    /// dictionary's entries whose engine category matches the filter
+    /// (0 = ALL), each row labeled through the dictionary's lens, keeping
+    /// every shown row's GLOBAL canonical catalog index in filter_map so a
+    /// pick always selects exactly the chosen phoneme. Runs on init,
+    /// dictionary and category changes only; fixed buffers, no allocation
+    /// (init proved each dictionary's full list fits, so the break below is
+    /// a backstop that cannot trigger). The result is ALWAYS a valid
+    /// NUL-terminated list — an empty one too (the ARPABET dictionary has
+    /// no tap/trill rows): the pane must clear, never keep the previous
+    /// rebuild's rows, and filter_count alone never clears raygui's joined
+    /// text.
     fn rebuildPhonemeFilter(self: *App, filter: c_int) void {
-        var temp: [phoneme_cap:0]u8 = undefined;
+        const d: usize = @intCast(std.math.clamp(self.dict_index, 0, @as(c_int, @intCast(dicts.len - 1))));
+        var label_buf: [row_label_cap]u8 = undefined;
         var len: usize = 0;
         var n: usize = 0;
-        for (0..self.selector_count) |i| {
-            const sym_ptr = c.chimera_arpabet_symbol(@intCast(i));
-            if (sym_ptr == null) continue;
-            const sym = std.mem.span(@as([*:0]const u8, @ptrCast(sym_ptr)));
-            if (sym.len == 0 or sym.len >= phoneme_cap) continue;
+        for (self.dict_entries[d][0..self.dict_counts[d]]) |ci| {
+            const e = self.entries[ci];
             if (filter != 0) {
-                @memcpy(temp[0..sym.len], sym);
-                temp[sym.len] = 0;
                 var info = std.mem.zeroes(c.ChimeraPhonemeInfo);
-                if (c.chimera_phoneme_info(&temp, &info) != 0) continue;
+                if (c.chimera_phoneme_info(e.ipa.ptr, &info) != 0) continue;
                 // Filter values are engine category value + 1 (0 is ALL);
                 // the header declares the categories 0..9 in order.
                 if (info.category != @as(c_uint, @intCast(filter - 1))) continue;
             }
-            if (len + sym.len + 1 >= selector_text_cap or n >= selector_max_symbols) break;
-            self.filter_map[n] = i;
+            const label = dictRowLabel(&label_buf, dicts[d].lens, e);
+            if (label.len == 0 or len + label.len + 1 >= selector_text_cap or n >= selector_max_symbols) break;
+            self.filter_map[n] = ci;
             n += 1;
-            @memcpy(self.filter_text[len .. len + sym.len], sym);
-            len += sym.len;
+            @memcpy(self.filter_text[len .. len + label.len], label);
+            len += label.len;
             self.filter_text[len] = ';';
             len += 1;
         }
-        if (len > 0) self.filter_text[len - 1] = 0;
+        // Terminate a valid list in BOTH cases: the empty filtered set
+        // (ARPABET + tap/trill) must blank the pane, not leave the previous
+        // rebuild's rows visible.
+        if (len > 0) {
+            self.filter_text[len - 1] = 0; // the last separator becomes the terminator
+        } else {
+            self.filter_text[0] = 0; // the empty list's terminator, right away
+        }
         self.filter_count = n;
+        // Deterministic guard over the invariant above: a rebuild always
+        // leaves a NUL exactly here (empty or not). Debug/ReleaseSafe trips
+        // the moment a rebuild lets stale rows through again.
+        std.debug.assert(self.filter_text[if (n == 0) 0 else len - 1] == 0);
         self.filter_pick_scroll = 0;
         // highlight the current phoneme's position in the filtered list
+        // (absent when the active dictionary does not carry it)
         self.filter_pick_index = -1;
-        const current: usize = @intCast(@max(self.selector_index, 0));
+        const current: usize = @intCast(@max(self.phoneme_index, 0));
         for (0..n) |k| {
             if (self.filter_map[k] == current) {
                 self.filter_pick_index = @intCast(k);
@@ -1031,31 +1260,22 @@ pub const App = struct {
             self.labelNote(hz);
         }
 
-        // Phoneme: adopt the host's selected catalog index (its mirror of
-        // select_phoneme and of incoming NRPNs) WITHOUT emitting
+        // Phoneme: adopt the host's selected canonical catalog index (its
+        // mirror of select_phoneme and of incoming NRPNs) WITHOUT emitting
         // select_phoneme. Out-of-range indices are ignored.
         const idx = self.host.get_phoneme(self.host.context);
-        const count: c_int = @intCast(self.selector_count);
-        if (idx >= 0 and idx < count and idx != self.selector_index) {
-            // idx is a valid non-negative catalog index here.
-            const sym_ptr = c.chimera_arpabet_symbol(@intCast(idx));
-            if (sym_ptr != null) {
-                const sym = std.mem.span(@as([*:0]const u8, @ptrCast(sym_ptr)));
-                const n = @min(sym.len, phoneme_cap - 1);
-                @memcpy(self.phoneme_buf[0..n], sym[0..n]);
-                self.phoneme_buf[n] = 0;
-                self.selector_index = idx;
-                self.phoneme_valid = asBool(c.chimera_phoneme_valid(&self.phoneme_buf));
-                self.refreshPhonemeCategory();
-                // The popup's filtered panes are browsing state: refresh the
-                // filter's highlight only while the popup is closed
-                // (rebuilding resets its scroll, which would yank an open
-                // browse); otherwise defer the rebuild.
-                if (self.popup == .none) {
-                    self.rebuildPhonemeFilter(self.phoneme_filter);
-                } else {
-                    self.filter_stale = true;
-                }
+        const count: c_int = @intCast(self.entry_count);
+        if (idx >= 0 and idx < count and idx != self.phoneme_index) {
+            self.phoneme_index = idx;
+            self.loadSelectedPhoneme();
+            // The popup's strip and panes are browsing state: refresh the
+            // filter's highlight only while the popup is closed (rebuilding
+            // resets its scroll, which would yank an open browse);
+            // otherwise defer the rebuild.
+            if (self.popup == .none) {
+                self.rebuildPhonemeFilter(self.phoneme_filter);
+            } else {
+                self.filter_stale = true;
             }
         }
 
@@ -1082,7 +1302,20 @@ const Ui = struct {
     age_box: c.Rectangle, // inline age readout/editor
     phoneme_button: c.Rectangle, // green press-and-hold-to-sound button
     select_box: c.Rectangle, // SELECT button (opens the categorized popup)
+    /// Standalone-only virtual-MIDI toggle (x166,y374,150x22 — the right
+    /// column's bottom transport row, drawn only when vm_visible; the AU
+    /// leaves the slot blank). Its rectangle overlaps no popup (the phoneme
+    /// popup ends at y318, the pitch popup at y328), so its input locks for
+    /// captures only (drawControls).
+    vm_toggle_box: c.Rectangle,
+    /// The toggle's noninteractive status panel (x324,y374,308x22, an 8px
+    /// gap right of the toggle; "OFF", "UNAVAILABLE" or the endpoint name,
+    /// centered) — plain drawing, no input.
+    vm_status_box: c.Rectangle,
+    /// The PITCH/HZ note button (left pitch row, x8,y332,54x22).
     note_box: c.Rectangle,
+    /// The exact-Hz display/editor (left pitch row, x66,y332,92x22; right
+    /// edge 158 aligns with the left column).
     hz_box: c.Rectangle,
     tabs_box: c.Rectangle,
     sliders: [grid_max]c.Rectangle,
@@ -1090,6 +1323,20 @@ const Ui = struct {
     /// font size that fits it.
     label_h: f32,
     label_px: c_int,
+    /// The PITCH/HZ labels' geometry (drawn at their boxes' x): y322 font8,
+    /// 2px above the pitch boxes at y332 and 2px below the age row
+    /// ending y316.
+    transport_label_y: c_int,
+    transport_label_px: c_int,
+    /// The green hold button's text rows (pixel offsets inside the 40px
+    /// button): ARPAbet spelling 13px, X-SAMPA 10px below it, manner 9px at
+    /// the bottom — or the X-SAMPA primary 16px with the manner 10px in
+    /// IPA mode.
+    hold_arpa_y: f32,
+    hold_xs_y: f32,
+    hold_cat_y: f32,
+    hold_ipa_y: f32,
+    hold_ipa_cat_y: f32,
 
     fn compute() Ui {
         var self: Ui = undefined;
@@ -1106,15 +1353,41 @@ const Ui = struct {
         self.xy_pad = .{ .x = card_x, .y = 192, .width = card_w, .height = 66 };
         self.gender_box = .{ .x = 48, .y = 274, .width = 102, .height = 20 };
         self.age_box = .{ .x = 48, .y = 296, .width = 102, .height = 20 };
-        // Bottom row of the left column (fixed 150px): green phoneme
-        // hold button x8..96, 4px gap, SELECT x100..158. Both fit their
+        // Green/select pronunciation row of the left column (fixed 150px):
+        // hold button x8..96, 4px gap, SELECT x100..158, both 40px tall at
+        // y356 (ending y396, a 4px bottom margin; 2px below the pitch boxes
+        // ending y354). Both fit their
         // labels ("SELECT" at raygui's default 10px ≈ 38px; the longest
         // category name ≈ 66px inside the 88px button).
-        self.phoneme_button = .{ .x = card_x, .y = 322, .width = 88, .height = 48 };
-        self.select_box = .{ .x = card_x + 92, .y = 322, .width = 58, .height = 48 };
-        self.note_box = .{ .x = 166, .y = 20, .width = 100, .height = 26 };
-        self.hz_box = .{ .x = 274, .y = 20, .width = 358, .height = 26 };
-        self.tabs_box = .{ .x = 166, .y = 64, .width = 300, .height = 24 };
+        self.phoneme_button = .{ .x = card_x, .y = 356, .width = 88, .height = 40 };
+        self.select_box = .{ .x = card_x + 92, .y = 356, .width = 58, .height = 40 };
+        // The right column's bottom transport row: the standalone-only
+        // virtual-MIDI toggle and its status panel (toggle x166..316, 8px
+        // gap, panel x324..632, y374..396 — a 4px bottom margin, below the
+        // deliberate y326..374 gap that closes the column; the AU never
+        // calls setVirtualMidiStatus, so the whole row stays blank there) —
+        self.vm_toggle_box = .{ .x = right_x, .y = 374, .width = 150, .height = 22 };
+        self.vm_status_box = .{ .x = right_x + 158, .y = 374, .width = 308, .height = 22 };
+        // — and the left column's pitch row sits between the age row
+        // (ending y316) and the pronunciation row: labels at y322 (2px
+        // above the boxes), note x8..62 y332..354, 4px gap, Hz x66..158
+        // (the left column's right edge).
+        self.note_box = .{ .x = 8, .y = 332, .width = 54, .height = 22 };
+        self.hz_box = .{ .x = 66, .y = 332, .width = 92, .height = 22 };
+        self.transport_label_y = 322;
+        self.transport_label_px = 8;
+        self.hold_arpa_y = 2;
+        self.hold_xs_y = 16;
+        self.hold_cat_y = 28;
+        self.hold_ipa_y = 3;
+        self.hold_ipa_cat_y = 25;
+        // Right column, top to bottom ("other things, space, VIRTUAL
+        // MIDI"): the category tab strip at the very top (y20..44, 8px
+        // above the grid's first labels), then the slider grid (base y52:
+        // labels there, slider rects from y66, last rect ending y326), then
+        // the deliberate empty gap down to the transport row at y374 (the
+        // AUDIO OFF warning parks there when it is showing).
+        self.tabs_box = .{ .x = 166, .y = 20, .width = 300, .height = 24 };
         self.label_h = 14;
         self.label_px = 12;
         for (0..grid_max) |i| {
@@ -1122,7 +1395,7 @@ const Ui = struct {
             const row = i % grid_rows;
             self.sliders[i] = .{
                 .x = right_x + @as(f32, @floatFromInt(col)) * (col_w + 16),
-                .y = 96 + @as(f32, @floatFromInt(row)) * row_h + self.label_h,
+                .y = 52 + @as(f32, @floatFromInt(row)) * row_h + self.label_h,
                 .width = col_w,
                 .height = 20,
             };
@@ -1631,17 +1904,23 @@ fn drawControls(app: *App, ui: *const Ui) void {
         }
     }
 
-    // Labels are derived from their rectangles. The phoneme hold button's
-    // category text lives inside the button (left column).
-    c.DrawText("PITCH", @intFromFloat(ui.note_box.x), 8, 10, col_text_dim);
-    c.DrawText("HZ", @intFromFloat(ui.hz_box.x), 8, 10, if (app.hz_valid) col_text_dim else col_error);
+    // Labels are derived from their rectangles and the layout's label
+    // geometry (Ui.compute): PITCH/HZ sit at their boxes' x, y322 font8 —
+    // 2px below the age row (ending y316) and 2px above the pitch boxes.
+    c.DrawText("PITCH", @intFromFloat(ui.note_box.x), ui.transport_label_y, ui.transport_label_px, col_text_dim);
+    c.DrawText("HZ", @intFromFloat(ui.hz_box.x), ui.transport_label_y, ui.transport_label_px, if (app.hz_valid) col_text_dim else col_error);
 
-    // Current phoneme: the green press-and-hold-to-sound button itself shows
-    // the synchronized symbol (and its engine category in small text).
-    // Symbols arrive only from the categorized selector, so it can never
-    // show an invalid state; press inside starts the sound, release anywhere
-    // stops it (handled in update()). Direct IPA input stays an engine API,
-    // not a GUI field.
+    // Current phoneme: the green press-and-hold-to-sound button shows the
+    // selection through the ACTIVE dictionary's lens — IPA mode: X-SAMPA
+    // primary; ARPABET mode: the base spelling large with the X-SAMPA
+    // smaller under it (always visible; an IPA-only entry selected while
+    // ARPABET is active falls back to X-SAMPA) — plus the engine category in
+    // small text. The Unicode IPA itself is never drawn (raylib's default
+    // font has no IPA glyphs; no font is loaded); it is only what
+    // start_preview sounds. Entries arrive only from the catalog, so it can
+    // never show an invalid state; press inside starts the sound, release
+    // anywhere stops it (handled in update()). Direct IPA input stays an
+    // engine API, not a GUI field.
     app.phoneme_valid = asBool(c.chimera_phoneme_valid(&app.phoneme_buf));
     app.refreshPhonemeCategory();
     {
@@ -1649,24 +1928,62 @@ fn drawControls(app: *App, ui: *const Ui) void {
         const fill: Color = if (app.holding) col_hold_active else col_hold_idle;
         c.DrawRectangleRounded(btn, 0.25, 8, fill);
         c.DrawRectangleRoundedLinesEx(btn, 0.25, 8, 1, col_hold_border);
-        const sym = std.mem.sliceTo(&app.phoneme_buf, 0);
-        const sym_tw = c.MeasureText(sym.ptr, 16);
-        c.DrawText(
-            sym.ptr,
-            @intFromFloat(btn.x + (btn.width - @as(f32, @floatFromInt(sym_tw))) / 2),
-            @intFromFloat(btn.y + 6),
-            16,
-            col_text,
-        );
-        if (app.phoneme_cat_label[0] != 0) {
-            const cat_tw = c.MeasureText(&app.phoneme_cat_label, 10);
+        const idx: usize = @intCast(@max(app.phoneme_index, 0));
+        const e: Entry = if (idx < app.entry_count) app.entries[idx] else empty_entry;
+        const lens = dicts[@intCast(std.math.clamp(app.dict_index, 0, @as(c_int, @intCast(dicts.len - 1))))].lens;
+        if (lens == .arpabet and e.arpabet != null) {
+            // ARPABET mode: spelling primary (13px), X-SAMPA secondary
+            // (10px), manner small (9px) — three rows inside the 40px
+            // button (rows y+2/+16/+28, from Ui.compute).
+            const a = e.arpabet.?;
+            const a_tw = c.MeasureText(a.ptr, 13);
             c.DrawText(
-                &app.phoneme_cat_label,
-                @intFromFloat(btn.x + (btn.width - @as(f32, @floatFromInt(cat_tw))) / 2),
-                @intFromFloat(btn.y + 30),
-                10,
-                col_text_dim,
+                a.ptr,
+                @intFromFloat(btn.x + (btn.width - @as(f32, @floatFromInt(a_tw))) / 2),
+                @intFromFloat(btn.y + ui.hold_arpa_y),
+                13,
+                col_text,
             );
+            const x_tw = c.MeasureText(e.xsampa.ptr, 10);
+            c.DrawText(
+                e.xsampa.ptr,
+                @intFromFloat(btn.x + (btn.width - @as(f32, @floatFromInt(x_tw))) / 2),
+                @intFromFloat(btn.y + ui.hold_xs_y),
+                10,
+                col_text,
+            );
+            if (app.phoneme_cat_label[0] != 0) {
+                const cat_tw = c.MeasureText(&app.phoneme_cat_label, 9);
+                c.DrawText(
+                    &app.phoneme_cat_label,
+                    @intFromFloat(btn.x + (btn.width - @as(f32, @floatFromInt(cat_tw))) / 2),
+                    @intFromFloat(btn.y + ui.hold_cat_y),
+                    9,
+                    col_text_dim,
+                );
+            }
+        } else {
+            // IPA mode (or an IPA-only entry in ARPABET mode): X-SAMPA
+            // primary (16px), manner small (10px) — rows y+3/+25 inside the
+            // 40px button (from Ui.compute).
+            const sym_tw = c.MeasureText(e.xsampa.ptr, 16);
+            c.DrawText(
+                e.xsampa.ptr,
+                @intFromFloat(btn.x + (btn.width - @as(f32, @floatFromInt(sym_tw))) / 2),
+                @intFromFloat(btn.y + ui.hold_ipa_y),
+                16,
+                col_text,
+            );
+            if (app.phoneme_cat_label[0] != 0) {
+                const cat_tw = c.MeasureText(&app.phoneme_cat_label, 10);
+                c.DrawText(
+                    &app.phoneme_cat_label,
+                    @intFromFloat(btn.x + (btn.width - @as(f32, @floatFromInt(cat_tw))) / 2),
+                    @intFromFloat(btn.y + ui.hold_ipa_cat_y),
+                    10,
+                    col_text_dim,
+                );
+            }
         }
     }
 
@@ -1912,28 +2229,38 @@ fn drawControls(app: *App, ui: *const Ui) void {
         app.endContinuousGesture();
     }
 
-    // Audio status: short message, bottom of the left column.
+    // Audio status: short warning message. The right column's deliberate
+    // gap (slider grid ends y326, virtual-MIDI starts y374) is the one free
+    // right-column spot, so the warning parks there (right_x, y344) and can
+    // never overlap the grid or the VM row; the gap stays blank while the
+    // audio is okay.
     if (!app.audio_ok) {
-        c.DrawText("AUDIO OFF - SILENT", 8, 386, 10, col_status);
+        c.DrawText("AUDIO OFF - SILENT", right_x, 344, 10, col_status);
     }
 
-    // Popup geometry: the ARPAbet popup is two panes (categories left,
-    // filtered symbols right); the pitch popup is a single list. SELECT
-    // lives in the left column's bottom row, so its popup opens as a fixed
-    // bounded panel ABOVE it (y8..318), fully inside the window and clear of
-    // the SELECT/phoneme buttons (y322+). The pitch popup opens below its
-    // note button. Both scroll, so every category and symbol is reachable.
-    const arpabet_popup = c.Rectangle{
+    // Popup geometry: the phoneme popup is a TOP-LEVEL dictionary strip above
+    // two panes (the engine's manner categories left, the active dictionary's
+    // filtered entries right). It opens as a fixed bounded panel (y8..318),
+    // fully inside the window and clear of every bottom control (the pitch
+    // row starts at y322, the pronunciation row at y356, virtual-MIDI at
+    // y374). The pitch popup is a single list that opens UPWARD from the
+    // pitch row's note button: x = note_box.x, top y8, bottom at
+    // note_box.y - 4 (height note_box.y - 12 = 320) — 4px clear of the note
+    // button beneath (y332); it paints over the small PITCH/HZ labels while
+    // open, which is fine (plain text, no live input beneath it), and it no
+    // longer reaches SELECT (y356). Both panes scroll, so every
+    // category and entry is reachable.
+    const phoneme_popup = c.Rectangle{
         .x = 8,
         .y = 8,
-        .width = 204, // category pane 88 + gap 4 + symbol pane 112
+        .width = 204, // strip 24 + category pane 88 + gap 4 + entry pane 112
         .height = 310,
     };
     const pitch_popup = c.Rectangle{
         .x = ui.note_box.x,
-        .y = ui.note_box.y + ui.note_box.height + 4,
+        .y = 8,
         .width = 110,
-        .height = 338,
+        .height = ui.note_box.y - 12, // bottom at note_box.y - 4
     };
 
     // Close the open popup on a click outside it and outside both toggle
@@ -1944,7 +2271,7 @@ fn drawControls(app: *App, ui: *const Ui) void {
         !c.CheckCollisionPointRec(mouse_pos, ui.note_box))
     {
         const open_bounds: c.Rectangle = switch (app.popup) {
-            .arpabet => arpabet_popup,
+            .phoneme => phoneme_popup,
             .pitch => pitch_popup,
             .none => c.Rectangle{ .x = 0, .y = 0, .width = 0, .height = 0 },
         };
@@ -1956,16 +2283,65 @@ fn drawControls(app: *App, ui: *const Ui) void {
     // Live selector buttons (outside the main lock so they can toggle/close
     // the popup from any state) — but during an XY/numeric capture they are
     // locked (still drawn) so they can neither engage nor consume the
-    // release.
+    // release. raygui's GuiLock is STATE, not a counted nested lock, so
+    // every control here owns its full lock -> call -> unlock window: an
+    // unlock inside a shared window would re-arm every control drawn after
+    // it, and a control outside its own condition must stay live. Nothing
+    // else is instantiated between the windows, so the unlocked gaps are
+    // inert. The final layout is non-overlapping: SELECT (y356..396), the
+    // note button (y332..354) and the virtual-MIDI toggle (y374..396) sit
+    // beneath no popup (the phoneme popup ends at y318, the pitch popup at
+    // y328), so the obsolete popup-specific input masks are gone — every
+    // lock window here is capture-only, and a painted-over click cannot
+    // happen (and must not be reintroduced as click-through).
+    // SELECT: capture-only lock. Unlocked it toggles the phoneme popup
+    // exactly as before.
     if (capture) c.GuiLock();
     const select_pressed = c.GuiButton(ui.select_box, "SELECT") != 0;
+    if (capture) c.GuiUnlock();
+    // The pitch note button (x8..62, y332..354) is likewise clear of every
+    // popup (the pitch popup ends 4px above it, the phoneme popup at y318):
+    // capture-only lock. Unlocked it opens/closes its own pitch popup
+    // exactly as before, and nothing can fire beneath a popup's paint.
+    if (capture) c.GuiLock();
     const note_pressed = c.GuiButton(ui.note_box, &app.note_label) != 0;
     if (capture) c.GuiUnlock();
+    // Standalone-only: the virtual-MIDI toggle (the right column's bottom
+    // transport row, x166..316 y374..396). Its rectangle overlaps no popup
+    // either, so its lock window is capture-only as well (still drawn; can
+    // neither engage nor consume the release). The status panel beside it
+    // is noninteractive drawing.
+    if (app.vm_visible) {
+        // Actual-state semantics: the visual starts from the endpoint's
+        // REAL state, and a click only records the one-shot request — the
+        // stored state never optimistically flips, so the toggle cannot
+        // drift from reality while main applies the request and reports
+        // back through setVirtualMidiStatus.
+        if (capture) c.GuiLock();
+        var active = app.vm_enabled;
+        _ = c.GuiToggle(ui.vm_toggle_box, "VIRTUAL MIDI", &active);
+        if (active != app.vm_enabled)
+            app.vm_toggle = true;
+        if (capture) c.GuiUnlock();
+        // the status panel: a subtle panel/border with the bounded,
+        // App-owned status ("OFF", "UNAVAILABLE" or the endpoint name)
+        // centered at font 12 — plain drawing, no input, no lock
+        c.DrawRectangleRec(ui.vm_status_box, col_panel);
+        c.DrawRectangleLinesEx(ui.vm_status_box, 1, col_panel_border);
+        const vm_tw = c.MeasureText(&app.vm_status, 12);
+        c.DrawText(
+            &app.vm_status,
+            @intFromFloat(ui.vm_status_box.x + (ui.vm_status_box.width - @as(f32, @floatFromInt(vm_tw))) / 2),
+            @intFromFloat(ui.vm_status_box.y + (ui.vm_status_box.height - 12) / 2 + 2),
+            12,
+            col_text_dim,
+        );
+    }
     if (!capture) {
         if (select_pressed) {
-            if (app.popup != .arpabet) app.defocusAll();
-            app.popup = if (app.popup == .arpabet) .none else .arpabet;
-            if (app.popup == .arpabet) {
+            if (app.popup != .phoneme) app.defocusAll();
+            app.popup = if (app.popup == .phoneme) .none else .phoneme;
+            if (app.popup == .phoneme) {
                 app.phoneme_filter_scroll = 0;
                 app.filter_pick_scroll = 0;
             }
@@ -1981,24 +2357,45 @@ fn drawControls(app: *App, ui: *const Ui) void {
 
     // The open popup's lists, drawn last so they sit above every control.
     // raygui's lists scroll (wheel + scrollbar) so every category and every
-    // filtered symbol is reachable; they return RESULT_CHANGED whenever the
+    // filtered entry is reachable; they return RESULT_CHANGED whenever the
     // selection moves, including to -1 when the selected row is clicked
-    // again. The ARPAbet popup is two panes: engine categories left, the
-    // filtered catalog symbols right (filter_map preserves each symbol's
-    // global catalog index, so a pick starts exactly the chosen phoneme).
-    if (app.popup == .arpabet) {
+    // again. The phoneme popup is a dictionary strip ABOVE two panes: the
+    // strip is the top-level dictionary selector (never a peer of the
+    // manner categories), the left pane is the engine category filter, the
+    // right pane the active dictionary's filtered entries (filter_map
+    // preserves each row's global canonical catalog index, so a pick always
+    // selects exactly the chosen phoneme — whichever dictionary showed it).
+    if (app.popup == .phoneme) {
+        const dict_bounds = c.Rectangle{
+            .x = phoneme_popup.x,
+            .y = phoneme_popup.y,
+            .width = phoneme_popup.width,
+            .height = 24,
+        };
         const cat_bounds = c.Rectangle{
-            .x = arpabet_popup.x,
-            .y = arpabet_popup.y,
+            .x = phoneme_popup.x,
+            .y = phoneme_popup.y + 28,
             .width = 88,
-            .height = arpabet_popup.height,
+            .height = phoneme_popup.height - 28,
         };
         const sym_bounds = c.Rectangle{
-            .x = arpabet_popup.x + 92,
-            .y = arpabet_popup.y,
+            .x = phoneme_popup.x + 92,
+            .y = phoneme_popup.y + 28,
             .width = 112,
-            .height = arpabet_popup.height,
+            .height = phoneme_popup.height - 28,
         };
+
+        // The dictionary strip: switching dictionaries rebuilds the right
+        // pane within the new dictionary (the category filter itself stays —
+        // it applies within whichever dictionary is active). A user-driven
+        // switch may reset the pane's scroll; host-driven changes never
+        // touch this browsing state (see syncFromHost).
+        const prev_dict = app.dict_index;
+        _ = c.GuiToggleGroup(dict_bounds, &app.dict_text, &app.dict_index);
+        if (app.dict_index != prev_dict) {
+            app.dict_index = std.math.clamp(app.dict_index, 0, @as(c_int, @intCast(dicts.len - 1)));
+            app.rebuildPhonemeFilter(app.phoneme_filter);
+        }
 
         const prev_filter = app.phoneme_filter;
         const cat_result = c.GuiListView(cat_bounds, &app.category_text, &app.phoneme_filter_scroll, &app.phoneme_filter);
@@ -2016,8 +2413,8 @@ fn drawControls(app: *App, ui: *const Ui) void {
             if (app.filter_pick_index >= 0) {
                 const k: usize = @intCast(app.filter_pick_index);
                 if (k < app.filter_count) {
-                    app.selector_index = @intCast(app.filter_map[k]);
-                    app.applySelectorPick();
+                    app.phoneme_index = @intCast(app.filter_map[k]);
+                    app.applyPhonemePick();
                     app.popup = .none;
                 } else {
                     app.filter_pick_index = prev_pick;
@@ -2067,10 +2464,11 @@ fn nearestPitchIndex(hz: f32) c_int {
 /// Create one UI view over the host's engine. Allocates (c_allocator, for
 /// the C side's free/malloc pairing), validates the callbacks, then
 /// initializes the view's mirrors through the host: the pitch display (the
-/// note list selection follows the host's current pitch), the engine
-/// ARPAbet catalog, the selected phoneme, every parameter and the initial
-/// head. The engine OWNER has created and configured its engine before
-/// this call; the UI only reads it back. Never touches the render thread.
+/// note list selection follows the host's current pitch), the engine's
+/// canonical phoneme catalog and its dictionaries, the selected phoneme,
+/// every parameter and the initial head. The engine OWNER has created and
+/// configured its engine before this call; the UI only reads it back. Never
+/// touches the render thread.
 pub fn create(host: *const c.MCUIHost) CreateError!*App {
     const vtable = Host.fromC(host) orelse return error.MissingHostCallback;
     const app = std.heap.c_allocator.create(App) catch return error.OutOfMemory;
@@ -2088,13 +2486,16 @@ pub fn create(host: *const c.MCUIHost) CreateError!*App {
     app.pitch_index = nearestPitchIndex(hz);
 
     // Default phoneme "AA" as the pre-catalog fallback; the catalog init
-    // selects its matching entry.
+    // selects its matching canonical entry and the canonical IPA below
+    // replaces the fallback text.
     @memcpy(app.phoneme_buf[0..2], "AA");
 
-    // ARPAbet selector: load the catalog once (fails cleanly on a contract
-    // violation) and build the category panes from the engine metadata.
-    if (!app.initSelector()) return error.CatalogFailed;
+    // Canonical phoneme catalog: load it and the dictionaries once (fails
+    // cleanly on a contract violation), build the category pane from the
+    // engine metadata, and adopt the default selection's canonical IPA.
+    if (!app.initCatalog()) return error.CatalogFailed;
     if (!app.initCategoryText()) return error.CatalogFailed;
+    app.loadSelectedPhoneme();
     app.rebuildPhonemeFilter(0);
 
     // Tab strip: split the tab bounds evenly across the categories.
@@ -2163,4 +2564,30 @@ pub fn recoverAfterNonfinite(app: *App) void {
 /// "AUDIO OFF - SILENT" line.
 pub fn setAudioStatus(app: *App, ok: bool) void {
     app.audio_ok = ok;
+}
+
+/// Standalone-only: reveal or hide the virtual-MIDI toggle and its status
+/// panel (the right column's bottom transport row — the AU never calls
+/// this, so the row stays blank there; every other part of the layout is
+/// shared) and
+/// mirror the endpoint's ACTUAL state into the toggle visual. `status`
+/// ("OFF", "UNAVAILABLE" or the endpoint name) is COPIED into App-owned
+/// NUL-terminated storage — bounded, longer text truncates, no borrowed
+/// slice survives the call.
+pub fn setVirtualMidiStatus(app: *App, visible: bool, enabled: bool, status: []const u8) void {
+    app.vm_visible = visible;
+    app.vm_enabled = enabled;
+    const n = @min(status.len, vm_status_cap - 1);
+    @memcpy(app.vm_status[0..n], status[0..n]);
+    app.vm_status[n] = 0;
+}
+
+/// Standalone-only: take the one-shot virtual-MIDI toggle request — true at
+/// most once per click. The caller applies it and reports the result back
+/// through setVirtualMidiStatus; until then the toggle visual keeps showing
+/// the actual state.
+pub fn takeVirtualMidiToggle(app: *App) bool {
+    const pending = app.vm_toggle;
+    app.vm_toggle = false;
+    return pending;
 }

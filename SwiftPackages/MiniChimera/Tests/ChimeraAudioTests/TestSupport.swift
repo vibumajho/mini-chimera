@@ -307,7 +307,9 @@ enum Fixture {
     /// A4 = 440 Hz at note 69.
     static func noteHz(_ note: UInt8) -> Double { 440.0 * pow(2.0, (Double(note) - 69.0) / 12.0) }
 
-    /// The engine catalog's one-letter bytes for the pronunciation NRPN.
+    /// The six pronunciation NRPN messages for one phoneme through the
+    /// IPA dictionary (CC6 = 73, CC38 = the raw catalog index / `ipaValue`), as raw
+    /// (status, d1, d2) triples.
     static func nrpnStream(for phoneme: Pronunciation, channel: UInt8) -> [(status: UInt8, d1: UInt8, d2: UInt8)] {
         var stream: [(UInt8, UInt8, UInt8)] = []
         PronunciationNRPN.forEachMessage(for: phoneme, channel: channel) { message in

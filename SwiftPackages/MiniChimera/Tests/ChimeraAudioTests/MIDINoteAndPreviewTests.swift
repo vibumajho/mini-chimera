@@ -208,14 +208,50 @@ final class MIDINoteTests: XCTestCase {
         let events = stream.map { (offset: 0, status: $0.0, d1: $0.1, d2: $0.2) }
         _ = render(midiAt: events)
         XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.iy.rawValue))
-        // A dangling half-selection on channel 0 does not affect channel 5.
+        // A dangling half-selection with a dictionary on channel 0 does
+        // not affect channel 5's decoder.
         _ = render(midiAt: [(0, MIDI.control(channel: 0), 99, 0),
-                        (0, MIDI.control(channel: 0), 6, Pronunciation.arpabetDictionary)])
+                        (0, MIDI.control(channel: 0), 6, 73)])
         XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.iy.rawValue))
         // Channel 5's decoder still works afterwards.
         let second = Fixture.nrpnStream(for: .uw, channel: 5)
         _ = render(midiAt: second.map { (offset: 0, status: $0.0, d1: $0.1, d2: $0.2) })
         XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.uw.rawValue))
+    }
+
+    /// Every one of the 16 channels selects through its own decoder; the
+    /// engine-wide selection follows the last applied channel's phoneme.
+    func testAllSixteenChannelsSelectThroughTheirOwnDecoders() {
+        let phonemes = Pronunciation.allCases
+        // Each channel's full exchange, all in one block.
+        var events: [(offset: Int, status: UInt8, d1: UInt8, d2: UInt8)] = []
+        var expected = Pronunciation.aa
+        for channel: UInt8 in 0...15 {
+            let phoneme = phonemes[(Int(channel) * 5 + 40) % phonemes.count]
+            expected = phoneme
+            for message in Fixture.nrpnStream(for: phoneme, channel: channel) {
+                events.append((0, message.status, message.d1, message.d2))
+            }
+        }
+        _ = render(midiAt: events, frames: 2048)
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(expected.rawValue),
+                       "the last channel's selection owns the engine-wide target")
+        // An unknown dictionary on channel 2 is ignored by channel 2's
+        // decoder and disturbs no other channel's state.
+        let before = engine.mirroredSelection()
+        _ = render(midiAt: [(0, MIDI.control(channel: 2), 6, 100),
+                            (0, MIDI.control(channel: 2), 38, 100)])
+        let after = engine.mirroredSelection()
+        XCTAssertEqual(after.phonemeIndex, before.phonemeIndex)
+        // Channel 15's decoder is live and independent: a fresh
+        // selection there (no RPN Null) applies through it alone.
+        let reselect = Pronunciation.ey
+        let reselectEvents = PronunciationNRPN.messages(for: reselect, channel: 15)[0..<4].map {
+            (0, $0.status, $0.controller, $0.value)
+        }
+        _ = render(midiAt: reselectEvents)
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(reselect.rawValue),
+                       "channel 15's decoder still selects")
     }
 
     func testResetCommandClearsEverythingButThePatch() {
@@ -282,17 +318,30 @@ final class NRPNEchoTests: XCTestCase {
         XCTAssertEqual(collector.count, 0)
     }
 
-    func testInvalidNRPNByteIsIgnored() {
-        // A one-letter byte outside the table does not select or deselect.
-        renderMIDI(Fixture.nrpnStream(for: .iy, channel: 0))
+    func testUnknownDictionaryAndValueAreIgnored() {
+        // An unknown dictionary ID or an unknown value in a known one
+        // does not select or deselect: the selection and the stored CC6
+        // survive both. IY: IPA dictionary value 10.
+        renderMIDI([(0xB0, 99, 0), (0xB0, 98, 0), (0xB0, 6, 73), (0xB0, 38, 10)])
         let before = engine.mirroredSelection()
-        var stream = Fixture.nrpnStream(for: .iy, channel: 0)
-        // Replace the CC38 value with a byte that maps to no phoneme.
-        var broken = stream
-        broken[3] = (0xB0, 38, 0x30) // '0' maps to nothing
-        renderMIDI(broken)
+        XCTAssertEqual(before.phonemeIndex, UInt32(Pronunciation.iy.rawValue))
+        // 99 is no IPA dictionary wire value: ignored, dictionary retained.
+        renderMIDI([(0xB0, 38, 99)])
         let after = engine.mirroredSelection()
-        XCTAssertEqual(before.phonemeIndex, after.phonemeIndex)
+        XCTAssertEqual(after.phonemeIndex, before.phonemeIndex)
+        XCTAssertEqual(after.generation, before.generation)
+        // The still-active selection keeps applying: the stored
+        // dictionary serves IY's value again.
+        renderMIDI([(0xB0, 38, 10)])
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.iy.rawValue))
+        // A newer CC6 with an unknown dictionary (75) replaces the stored
+        // one: its CC38s select nothing, and neither rolls back.
+        renderMIDI([(0xB0, 6, 75), (0xB0, 38, 10)])
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.iy.rawValue))
+        // A known dictionary restores decoding — the ARPAbet one carries
+        // IY's original one-letter byte 'i' (105).
+        renderMIDI([(0xB0, 6, 76), (0xB0, 38, UInt8(ascii: "i"))])
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.iy.rawValue))
     }
 
     func testUISelectEmitsExactlySixAtBlockTimestamp() {

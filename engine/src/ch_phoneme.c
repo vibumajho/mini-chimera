@@ -50,19 +50,38 @@ static const char *arpa(const char *b, size_t n)
 }
 
 /* diphthongs and r-coloured vowels expand to vowel sequences (ch_speech.c expand());
- * "ɚ" maps onto the single calibrated vowel "ɝ" */
+ * "ɚ" maps onto the single calibrated vowel "ɝ". One file-scope table: expand()
+ * resolves through it, and the read-only accessors below expose the set's size and
+ * each composite form's canonical IPA to the engine tests (WITHOUT a ch_phoneme.h
+ * declaration, which is not this change's to edit): the canonical 99-entry catalog
+ * (chimera.c) is validated against the actual calibrated tables plus this set, so a
+ * supported form cannot be silently omitted. No allocation, no IO, no instance. */
+static const char *const CH_EXPAND[][3] = {
+    {"aɪ", "a", "ɪ"}, {"aʊ", "a", "ʊ"}, {"ɔɪ", "ɔ", "ɪ"}, {"eɪ", "e", "i"},
+    {"oʊ", "o", "u"}, {"ɚ", "ɝ", 0},
+};
+#define CH_EXPAND_N ((uint32_t)(sizeof CH_EXPAND / sizeof CH_EXPAND[0]))
+
 static int expand(const char *ipa, const char **a, const char **b)
 {
-    static const char *const E[][3] = {{"aɪ", "a", "ɪ"}, {"aʊ", "a", "ʊ"}, {"ɔɪ", "ɔ", "ɪ"}, {"eɪ", "e", "i"},
-                                       {"oʊ", "o", "u"}, {"ɚ", "ɝ", 0}};
     unsigned i;
-    for (i = 0; i < sizeof E / sizeof E[0]; i++)
-        if (streq(E[i][0], ipa)) {
-            *a = E[i][1];
-            *b = E[i][2];
-            return E[i][2] ? 2 : 1;
+    for (i = 0; i < CH_EXPAND_N; i++)
+        if (streq(CH_EXPAND[i][0], ipa)) {
+            *a = CH_EXPAND[i][1];
+            *b = CH_EXPAND[i][2];
+            return CH_EXPAND[i][2] ? 2 : 1;
         }
     return 0;
+}
+
+uint32_t ch_phoneme_expand_count(void)
+{
+    return CH_EXPAND_N;
+}
+
+const char *ch_phoneme_expand_ipa(uint32_t index)
+{
+    return index < CH_EXPAND_N ? CH_EXPAND[index][0] : 0;
 }
 
 /* --------------------------------------------------------------------- tables --- */
