@@ -401,8 +401,9 @@ const char *chimera_arpabet_symbol(uint32_t index)
  * rows are the resolver's ARPAbet table order (their ARPAbet spellings and IPAs
  * match ch_phoneme_arpa_* and the resolver's own mapping, proven by the tests), and
  * they carry the ORIGINAL case-sensitive one-letter ARPAbet byte (the historical
- * table — the ARPABET dictionary's NRPN payload; the IPA dictionary's payload is
- * the canonical index itself, so no other mapping exists). The IPA-only rows
+ * table — the ARPABET dictionary's NRPN payload, unchanged by the protocol
+ * shift; the IPA dictionary's payload is the canonical index + 1, so no other
+ * mapping exists there). The IPA-only rows
  * 39..98 carry -1 there.
  *
  * The id column is a SEPARATE mapping from the wire values above: each row's
@@ -411,7 +412,8 @@ const char *chimera_arpabet_symbol(uint32_t index)
  * composites carry logical negatives (diphthongs aɪ aʊ ɔɪ eɪ oʊ -1..-5, ɝ -6,
  * affricates ts dz tʃ dʒ tɕ dʑ tʂ dʐ pf -101..-109). It is AU/internal canonical
  * identity only: never a protocol value, never a NRPN payload — the dictionary
- * selectors (73/76), the IPA dictionary's canonical-index payload and the ARPABET
+ * selectors (127/76), the IPA dictionary's SHIFTED payload (canonical index + 1,
+ * with 0 unused and never a phoneme) and the ARPABET
  * dictionary's one-letter byte are exactly as before and stay untouched by it.
  * The tests transcribe the id column independently and pin uniqueness, nonzero
  * and the exact reverse mapping.

@@ -150,7 +150,7 @@ int chimera_is_started(const Chimera *c);
  * unnumbered rhotic ɝ is -6, the unnumbered affricates ts dz tʃ dʒ tɕ dʑ tʂ dʐ pf
  * are -101..-109). This is pure canonical identity for AU/internal mapping tables:
  * it is NOT a protocol mapping and never travels on the pronunciation NRPN wire,
- * whose payloads stay exactly the canonical index (IPA dictionary) and the
+ * whose payloads stay exactly the SHIFTED IPA value (canonical index + 1) and the
  * original one-letter ARPAbet byte (ARPABET dictionary) described below — the
  * dictionary constants and payload semantics do not change with the IDs.
  *
@@ -159,14 +159,16 @@ int chimera_is_started(const Chimera *c);
  * sentinel: -1, except chimera_phoneme_id's 0, as documented below).
  *
  * Pronunciation NRPN exchange: the dictionary byte hosts transport alongside a
- * selection is one of the two constants below. The IPA dictionary's payload is the
- * canonical index itself (0..98, 7-bit, so nothing beyond catalog index/count is
- * needed on that path); the ARPABET dictionary's payload is the original
- * case-sensitive one-letter ARPAbet byte below. */
+ * selection is one of the two constants below. The IPA dictionary's payload is
+ * the canonical index + 1 (1..99, 7-bit — the value 0 is unused and never
+ * names a phoneme); the ARPABET
+ * dictionary's payload is the original case-sensitive one-letter ARPAbet byte
+ * below, unchanged by the shift. */
 
 /* The pronunciation NRPN's IPA dictionary selector: payload = canonical index
- * 0..chimera_phoneme_count()-1. */
-#define CHIMERA_NRPN_DICTIONARY_IPA 73
+ * + 1, 1..chimera_phoneme_count() — the value 0 is unused/invalid and never a
+ * phoneme: it must never map to index 0. */
+#define CHIMERA_NRPN_DICTIONARY_IPA 127
 /* The pronunciation NRPN's ARPABET dictionary selector: payload = the original
  * one-letter ARPAbet byte (chimera_phoneme_arpabet_value). */
 #define CHIMERA_NRPN_DICTIONARY_ARPABET 76
@@ -206,8 +208,8 @@ int32_t chimera_phoneme_index_for_arpabet_value(uint32_t value);
  * nonzero signed identity, unique per entry. Positive IDs are IPA numbers; the
  * unnumbered composites carry logical negatives (diphthongs -1..-5, ɝ -6,
  * affricates -101..-109). Canonical identity only — never a protocol value and
- * never on the NRPN wire (those payloads are the canonical index and the
- * one-letter ARPAbet byte, unchanged). 0 ONLY for an out-of-range index; no
+ * never on the NRPN wire (those payloads are the shifted IPA index+1 and the
+ * one-letter ARPAbet byte). 0 ONLY for an out-of-range index; no
  * valid entry has ID 0. Read-only: no allocation, no IO, no instance. */
 int32_t chimera_phoneme_id(uint32_t index);
 /* The canonical index carrying the given ID — the exact inverse of

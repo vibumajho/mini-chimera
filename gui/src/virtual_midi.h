@@ -6,7 +6,7 @@
  * the Audio Unit keeps its host-driven MIDI; nothing here is linked into
  * plugin-ui.
  *
- * Four platform-free layers share this header (gui/src/virtual_midi.c):
+ * The platform-free layers share this header (gui/src/virtual_midi.c):
  *   - vm_nrpn_*    the pronunciation NRPN decoder (pure, deterministic): the
  *     restored dictionary/value protocol (CC6 dictionary, CC38 7-bit phoneme
  *     value), 16 independent channel decoders.
@@ -20,17 +20,25 @@
  *     messages and sysex skips across calls.
  *   - vm_queue_*   the bounded preallocated SPSC message ring shared by the
  *     CoreMIDI read proc (producer) and the GUI main loop (consumer).
- * The shim (gui/src/virtual_midi_coremidi.c) adds the client/destination
- * lifecycle and resets the parser/queue on enable/disable; on non-macOS
- * builds it compiles to stubs that never enable, so "off" means no MIDI
- * client/destination exists anywhere.
+ *   - vm_param_*, vm_pout_* and vm_pron_*  the channel-1 OUTPUT planners
+ *     (pure): the fixed engine-parameter -> CC automation mapping, the
+ *     preview note sequencer (RPN bend range, quantized note + 14-bit bend,
+ *     exactly-once note endings) and the pronunciation selection NRPN
+ *     transaction. Planners only stage complete 3-byte messages into a
+ *     caller vm_queue; the caller sends them through the shim's virtual
+ *     source. Incoming MIDI never reaches these functions, so nothing a
+ *     host sends is ever echoed back out.
+ * The shim (gui/src/virtual_midi_coremidi.c) adds the client/destination/
+ * source lifecycle and resets the parser/queue on enable/disable; on
+ * non-macOS builds it compiles to stubs that never enable, so "off" means
+ * no MIDI client/endpoint exists anywhere.
  *
  * Thread model (binding): the CoreMIDI read proc runs on CoreMIDI's own
  * thread and ONLY feeds packet bytes into the parser and its preallocated
  * queue — it never calls the engine, allocates, or touches the UI/audio. The
  * GUI main thread owns the engine and drains the queue once per frame. The
- * parser/queue state is per-process static shim state (one destination per
- * process), so multiple app instances stay independent.
+ * parser/queue state is per-process static shim state (one destination and
+ * one source per process), so multiple app instances stay independent.
  */
 #ifndef VIRTUAL_MIDI_H
 #define VIRTUAL_MIDI_H
@@ -55,12 +63,19 @@ extern "C" {
  * with no armed dictionary does nothing.
  *
  * Whether a (dictionary, value) pair is KNOWN is the resolver's job (the
- * dictionaries are chimera.h's CHIMERA_NRPN_DICTIONARY_IPA = 73 — the value
- * is the canonical catalog index 0..98 — and CHIMERA_NRPN_DICTIONARY_ARPABET
- * = 76 — the value is the original one-letter byte of the first 39 entries):
- * this decoder reports every completed transfer, so unknown pairs do nothing
- * at the resolver while the selection and current dictionary stay in place.
- */
+ * dictionaries are chimera.h's CHIMERA_NRPN_DICTIONARY_IPA = 127 — the value is
+ * the SHIFTED payload, the canonical catalog index + 1 (1..99), with the value
+ * 0 unused/invalid and never a phoneme — and CHIMERA_NRPN_DICTIONARY_ARPABET
+ * = 76 — the value is the original one-letter byte of the first 39 entries,
+ * unchanged): this decoder reports every completed transfer, so unknown pairs
+ * do nothing at the resolver while the selection and current dictionary stay
+ * in place. Dictionary 0 — the retired placeholder transaction's CC6 value —
+ * is just an unknown dictionary now, so recordings made by older builds that
+ * still carry the placeholder pair (dictionary 0 / value 0) replay as
+ * DELIBERATE NO-OPs: they change no selected phoneme, no engine articulation,
+ * no mirror, no owner and no output. The same protects a CC38 value 0 under
+ * the IPA dictionary: an unused value, never a phoneme — it must never map
+ * to index 0 (AA). */
 
 #define VM_NRPN_CHANNELS 16
 
@@ -249,6 +264,229 @@ uint32_t vm_queue_dropped(const vm_queue *q);
 /* The shim's single shared queue (one destination per process). */
 vm_queue *vm_queue_shared(void);
 
+/* ------------------------------------------- parameter CC output mapping ---
+ *
+ * The standalone's UI-originated parameter changes leave the app as
+ * dedicated channel-1 CCs so a DAW can record parameter automation. The
+ * mapping is FIXED (standard-compliant: unassigned, non-reserved
+ * controllers that never collide with the protocol CCs 6/38/98/99/100/101,
+ * sustain 64 or panic 120/123): engine indices 0..11 map to CC20..31 and
+ * 12..28 to CC102..118 (chimera.h's CHIMERA_PARAM_COUNT is 29). NRPN stays
+ * PRONUNCIATION-ONLY (CC6 dictionary + CC38 value): parameters never ride
+ * NRPN, no parameter dictionary exists, and there is no master gain
+ * mapping (the standalone has none).
+ *
+ * A mapped CC byte spans the engine's parameter range linearly:
+ *   encode: round((value - min) / (max - min) * 127), clamped to 0..127
+ *     (below-range and non-finite values give 0, above-range gives 127,
+ *     a degenerate range only ever means min)
+ *   decode: min + (value / 127) * (max - min)
+ * The mapping is identical in both directions (vm_param_from_cc inverts
+ * vm_param_cc); an incoming mapped CC therefore decodes to the same value
+ * a UI change with it would encode from.
+ */
+
+int vm_param_cc(int param);   /* engine index -> CC number, -1 when unmapped */
+int vm_param_from_cc(int cc); /* CC number -> engine index, -1 when unmapped */
+uint8_t vm_param_encode(float min, float max, float value);
+float vm_param_decode(float min, float max, uint8_t value);
+/* One mapped channel-1 CC message (0xB0, cc, value) staged into `out`;
+ * unmapped engine indices stage nothing. */
+void vm_param_emit(vm_queue *out, int param, uint8_t value);
+
+/* ------------------------------------------------- preview note output ---
+ *
+ * The preview/speak hold leaves the standalone as a real channel-1 note so
+ * a DAW can record it with the exact microtonal pitch: EVERY accepted
+ * preview start runs the transaction vm_pout_preview_stage_phoneme +
+ * vm_pout_preview_stage_pitch + vm_pout_preview_stage_note, flushing
+ * between the phases and requesting a ~2 ms recording gap (vm_recording_gap)
+ * at the one boundary that needs it: the CURRENT phoneme's canonical IPA
+ * dictionary-127 NRPN snapshot goes out first (self-contained recordings
+ * even when the phoneme was selected before record-arm), then the 14-bit
+ * bend (LSB then MSB) — receivers are assumed to keep their own standard
+ * ±2-semitone RPN Pitch Bend Sensitivity, so NO RPN setup is sent — then —
+ * through the recording gap so the DAW cannot record the note-on BEFORE
+ * its bend at the same tick (real Logic captures reordered same-tick
+ * ON/BEND) — the note-on velocity 127. A normal start therefore requests
+ * ONE gap, after the flushed snapshot + bend and before the note-on. The
+ * snapshot transaction itself (vm_pron_select) is the protocol's plain
+ * six-message exchange (no placeholder). The note math quantizes the
+ * accepted pitch:
+ *   note = clamp(round(69 + 12*log2(hz/440)), 0..127)
+ *   bend = round(8192 + (exact_midi - note) * 4096), 0..16383
+ * where exact_midi is the unrounded 12-TET position. The bend range IS the
+ * ±2-semitone representation: a raw rounded bend outside 0..16383 would
+ * need a clamping that changes the pitch, so the pitch is NOT representable
+ * and nothing is emitted (never a wrong note) — bend 16384, the exact
+ * +2-semitone boundary above note 127, is refused exactly like any value
+ * beyond it (the 14-bit range ends at 16383; Swift PreviewNoteMIDI parity).
+ * The caller keeps the local preview sounding and reports the boundary.
+ *
+ * Exactly-once endings are the machine's own invariant: every ending
+ * (normal release, MIDI take-over, panic, engine reset, disable, a
+ * repeated preview start) emits note-off + bend center AT MOST once, only
+ * while a note is outstanding; a stale stop with nothing outstanding
+ * emits nothing. A live pitch edit on the sounding preview re-bends the
+ * same note, ends + restarts when the nearest note changes (bend BEFORE
+ * the new note-on, so a recorded playback never sounds a wrong pitch),
+ * ends cleanly when the pitch leaves the representable range, and begins
+ * a fresh sequence when it re-enters. All messages are channel 1:
+ * 0xB0 CC, 0xE0 bend, 0x90 note-on (velocity 127), 0x80 note-off
+ * (velocity 0).
+ */
+
+typedef struct {
+    uint8_t active; /* an output note-on is outstanding (not yet ended) */
+    uint8_t note;   /* the outstanding note number */
+    uint16_t bend;  /* the outstanding 14-bit bend */
+} vm_pout;
+
+void vm_pout_init(vm_pout *po);
+/* Nothing can be outstanding any more (post-disable/reset): a later stop
+ * emits nothing instead of a stale note-off. */
+void vm_pout_reset(vm_pout *po);
+int vm_pout_active(const vm_pout *po);
+/* The exact (unrounded) 12-TET position of hz: 69 + 12*log2(hz/440). */
+float vm_pout_exact_midi(float hz);
+/* Quantize hz: 1 and note/bend filled when representable (note 0..127 with
+ * the rounded bend inside 0..16383 — the ±2-semitone band, its exact +2
+ * edge refused), 0 when not (out untouched). */
+int vm_pout_quantize(float hz, uint8_t *note, uint16_t *bend);
+
+/* An accepted preview start at the accepted pitch: ends any still-
+ * outstanding note first (repeated start), then stages bend + note-on when
+ * hz is representable; an unrepresentable hz stages nothing. The ATOMIC
+ * one-call form of the standalone transaction's bend + note-on phases
+ * (also the live-pitch re-entry path); the previewStart binding instead
+ * runs the split form below so it can flush and gap between the bend and
+ * the note-on. Returns 1 when a note is sounding on output after the call. */
+int vm_pout_preview_start(vm_pout *po, vm_queue *out, float hz);
+
+/* PHASE 1 (of the standalone's accepted-preview-start OUTPUT transaction):
+ * ends any still-outstanding note exactly once (a repeated start), then
+ * stages the CURRENT phoneme's canonical IPA dictionary-127 NRPN selection
+ * (vm_pron_select — the same six-message exchange an explicit UI selection
+ * emits). The caller flushes this batch together with the pitch phase's
+ * bend (vm_pout_preview_stage_pitch) and requests the recording gap
+ * (vm_recording_gap) BEFORE staging the note-on
+ * (vm_pout_preview_stage_note), so a DAW recording this source keeps the
+ * bend ahead of the note-on. Each recording is thereby SELF-CONTAINED even
+ * when the phoneme was selected before the DAW started recording: a replay
+ * from any receiver state applies this phoneme first, then the later
+ * recorded selections (an initial A picked pre-arm is captured by the first
+ * preview start instead of being lost to whatever the receiver holds at
+ * replay time). The caller resolves `phoneme_index` from the SYMBOL THE
+ * PREVIEW STARTED WITH (chimera_phoneme_index on it — what actually
+ * sounds, not a separate mirror); the planner stays engine-independent.
+ * Returns 1 when a snapshot transaction was staged, 0 when nothing was
+ * staged (NULL arguments or an index outside the actual 1..99 payload
+ * range: no NRPN at all — the cleanup alone then, when one was
+ * outstanding). Pure output: the caller's selection mirror and
+ * articulation are its own business (no selected-state change, no
+ * re-articulation — the engine start happened before this was called). */
+int vm_pout_preview_stage_phoneme(vm_pout *po, vm_queue *out,
+                                  int phoneme_index);
+
+/* PHASE 2: quantize the accepted pitch and stage the 14-bit bend — WITHOUT
+ * the note-on (and with NO RPN setup: receivers keep their own standard
+ * ±2-semitone Pitch Bend Sensitivity), so the caller can flush (with the
+ * snapshot batch), request the recording gap (vm_recording_gap), and only
+ * then stage the note-on (vm_pout_preview_stage_note): a DAW that reorders
+ * same-tick note-on/pitch-bend (real Logic captures wrote ON before BEND)
+ * keeps the bend ahead of the note it shapes. Fills *note_out with the
+ * quantized note for phase 3 and records the planned note/bend in po — the
+ * output note becomes outstanding (po->active) only at the phase-3 note-on.
+ * Returns 1 when the bend staged (a gap must follow the flush), 0 when hz
+ * is unrepresentable: nothing at all is staged, no gap follows, and no
+ * note-on may be staged (the boundary report is the caller's). */
+int vm_pout_preview_stage_pitch(vm_pout *po, vm_queue *out, float hz,
+                                uint8_t *note_out);
+
+/* PHASE 3 (the last): stage the note-on (velocity 127) for the note phase
+ * 2 filled, marking the output note outstanding (po->active — echo
+ * suppression and the exactly-once endings arm here). The caller flushes
+ * this batch as the last output of the start. */
+void vm_pout_preview_stage_note(vm_pout *po, vm_queue *out, uint8_t note);
+/* A live pitch edit on the sounding preview (see above). Returns 1 when a
+ * note is sounding on output after the call. */
+int vm_pout_preview_pitch(vm_pout *po, vm_queue *out, float hz);
+/* The preview ended (release, take-over, panic, reset, disable): ends the
+ * outstanding note once (note-off then bend center); a stale stop with
+ * nothing outstanding stages nothing. Returns 1 when it ended a note. */
+int vm_pout_preview_stop(vm_pout *po, vm_queue *out);
+
+/* Echo suppression for an external MIDI loop: while an emitted preview note
+ * is outstanding (po->active), the app's own channel-1 note-on/note-off at
+ * po->note can come BACK as destination input — a DAW track whose input is
+ * this source and whose MIDI-thru output is this destination round-trips
+ * every emitted message. Reaching the note machine, the echoed note-on
+ * would fire VM_EV_START (a take-over that cancels the preview), and the
+ * exactly-once cleanup note-off that take-over emits (vm_pout_preview_stop)
+ * would return in turn and stop the voice mid-hold: a Speak hold — and
+ * every key sounded under it — dies within one round trip. Returns 1 when
+ * the message is the app's own echoed output and must be suppressed before
+ * vm_notes_*, 0 when it must apply.
+ *
+ * Scope is deliberately minimal: ONLY (channel 1, the outstanding po->note)
+ * note on/off is gated while it is outstanding — note-on velocity 0 rides
+ * the same 0x90 kind (velocity is not part of the decision; the caller
+ * normalizes it), every other channel, every other note, and ALL CC/bend
+ * traffic passes unchanged, and the output planners themselves are
+ * untouched. The gate is pure and SELF-DISARMING: it reads only po->active,
+ * which every ending (preview stop, take-over, panic, reset, disable)
+ * clears exactly once, so once the preview's note has ended the same note
+ * passes again — recorded playback into the standalone (nothing
+ * outstanding) is never gated.
+ *
+ * Accepted trade-off: while a preview is output-active, a GENUINE channel-1
+ * note-on/off at exactly the emitted pitch is indistinguishable from the
+ * echo and is suppressed too — during a live preview hold the voice stays
+ * preview-owned at that pitch instead of a destructive retrigger/kill, and
+ * the note applies again the moment the emitted note ends. One note on one
+ * channel for the lifetime of one emitted note cannot strand recorded
+ * playback or any other input. */
+int vm_pout_echo_suppress(const vm_pout *po, uint8_t status, uint8_t d1);
+
+/* ------------------------------------- pronunciation selection output ---
+ *
+ * An explicit UI phoneme selection (the standalone's select_phoneme host
+ * wrapper, AFTER the symbol resolved to a canonical catalog index) leaves
+ * the app as the canonical IPA dictionary-127 NRPN transaction — the SAME
+ * plain six-message exchange incoming pronunciation uses — so a DAW records
+ * the pick and a recorded preview note plays back with the selected phoneme.
+ * Exact protocol order, all channel 1 (0xB0):
+ *   1. CC99  = 0        NRPN MSB — parameter 0
+ *   2. CC98  = 0        NRPN LSB — the pronunciation selection 0/0
+ *   3. CC6   = 127      the IPA dictionary (chimera.h's
+ *                       CHIMERA_NRPN_DICTIONARY_IPA)
+ *   4. CC38 = index+1   the SHIFTED IPA payload — the canonical catalog
+ *                       index + 1 (1..99; the unused value 0 never names a
+ *                       phoneme) — the selection applies here
+ *   5. CC101 = 127      RPN Null MSB
+ *   6. CC100 = 127      RPN Null LSB
+ * The trailing Null pair deselects afterwards (a courtesy to the stream,
+ * not a terminator the decoder requires — the data applied at CC38).
+ *
+ * EVERY resolved selection stages the six-message exchange exactly once,
+ * including a re-selection of the SAME index (the AU's uiSelectPhoneme
+ * parity: the no-rearticulation rule is the caller's engine handling, not
+ * an output rule — a recorded stream must re-select the phoneme to
+ * reproduce it). Incoming pronunciation transfers never reach this
+ * function (the sender already holds the phoneme; echoing would
+ * double-record). This planner stays engine-independent: the caller
+ * resolves the index through the engine catalog first
+ * (0..chimera_phoneme_count()-1, the 99-row catalog), and the only guard
+ * here is the protocol's ACTUAL payload range — the shifted payload must
+ * stay inside 1..99, because a receiver maps exactly those values
+ * (value-1) and nothing above; an index whose payload would exceed 99
+ * stages nothing (never a partial or dead transaction).
+ *
+ * Returns 1 when the six-message exchange was staged (a valid index), 0
+ * when nothing was staged (a NULL queue or an out-of-range index) — the
+ * caller's single source for "did a snapshot go out" decisions. */
+int vm_pron_select(vm_queue *out, int index);
+
 /* --------------------------------------------------- MIDI 1 byte assembler ---
  *
  * Legacy CoreMIDI packets are raw byte streams and MAY split a message,
@@ -278,19 +516,23 @@ void vm_parser_bytes(vm_parser *p, vm_queue *q, const uint8_t *bytes, unsigned l
  * macOS-only real implementation (gui/src/virtual_midi_coremidi.c); non-mac
  * builds stub everything and vm_enable always fails. All calls are
  * main-thread only. Client and endpoint names embed the PID so multiple app
- * instances coexist (endpoint: "mini-chimera standalone <pid>").
+ * instances coexist (destination: "mini-chimera standalone <pid>", source:
+ * "mini-chimera standalone <pid> Output").
  *
  * Disabling tears down CoreMIDI and resets the queue/parser. The CALLER
- * (gui/src/virtual_midi.zig's toggle) additionally clears the voice state
- * and stops a MIDI-owned sounding voice: no message can arrive while
- * disabled, so a held note would otherwise ring forever.
+ * (gui/src/virtual_midi.zig's toggle) additionally clears the voice state,
+ * stops a MIDI-owned sounding voice and stages the active-preview output
+ * cleanup BEFORE calling this, so the note-off lands while the source
+ * still exists: no message can arrive while disabled, so a held note
+ * would otherwise ring forever.
  */
 
-/* Create the client + virtual destination and start queueing. Idempotent
- * while enabled; 1 on success, 0 on failure (nothing created then). */
+/* Create the client + virtual destination + virtual source and start
+ * queueing. Idempotent while enabled; 1 on success, 0 on failure (nothing
+ * created then). */
 int vm_enable(void);
-/* Dispose the destination and client, then reset the queue and parser.
- * Idempotent. */
+/* Dispose the destination and source, then the client, then reset the
+ * queue and parser. Idempotent. */
 void vm_disable(void);
 /* The unique endpoint name (static storage, valid while enabled), else NULL. */
 const char *vm_endpoint_name(void);
@@ -298,6 +540,30 @@ const char *vm_endpoint_name(void);
 int vm_pop(uint8_t *status, uint8_t *d1, uint8_t *d2);
 /* Messages dropped at the shared queue's full condition since enable. */
 uint32_t vm_dropped(void);
+/* Send one complete 3-byte channel message through the virtual source
+ * (MIDIReceived, one packet per call). Main thread only; 1 when the source
+ * exists and the packet was delivered. */
+int vm_send(uint8_t status, uint8_t d1, uint8_t d2);
+
+/* The recommended recording gap: ~2 ms of timestamp separation, empirically
+ * enough for a DAW's recording engine to keep same-tick events distinct
+ * instead of coalescing or reordering them — a normal preview start
+ * requests ONE of these gaps, after the flushed phoneme snapshot + pitch
+ * bend and before the note-on (keeping the bend ahead of the note-on,
+ * which real Logic captures wrote first at the same tick). */
+#define VM_RECORDING_GAP_US 2000u
+
+/* Request a recording gap: every packet sent from the virtual source
+ * BEFORE `microseconds` of real time have passed is timestamped at that
+ * future host time, so a DAW recording this source sees the messages sent
+ * now (a preview start's just-flushed snapshot + bend) separated from the
+ * messages sent next (the note-on) by the requested interval — while the
+ * SEND ORDER itself is untouched and nothing blocks: the floor is a packet
+ * timestamp, not a sleep, so local audio never waits. The floor self-
+ * expires once real time passes it (later sends are timestamped immediate
+ * again); a fresh request overwrites any pending floor. No-op while
+ * disabled. Main thread only. */
+void vm_recording_gap(uint32_t microseconds);
 
 #ifdef __cplusplus
 }

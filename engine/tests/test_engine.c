@@ -1766,8 +1766,8 @@ static void scenario_phoneme_info(void)
  * a junk entry), the resolver agreeing with the ARPAbet column row-for-row (no
  * second inventory), the reverse lookups (canonical IPA, base ARPAbet spelling,
  * one-letter ARPAbet byte, canonical phoneme ID and the two stressed remaps),
- * the NRPN dictionary constants pinned (73: the payload is the canonical index
- * itself, 7-bit; 76: the payload is the one-letter byte — the canonical-ID
+ * the NRPN dictionary constants pinned (127: the payload is the SHIFTED
+ * canonical index + 1 — 1..99, with 0 unused and never a phoneme; 76: the payload is the one-letter byte — the canonical-ID
  * column is AU/internal identity only and never a wire value), and the old
  * ARPAbet wrappers matching the first 39 entries exactly — with every
  * out-of-range index and every unknown byte, text or ID rejected. No engine
@@ -1892,10 +1892,12 @@ static void scenario_catalog99(void)
     CHECK(n == 99);
     CHECK(n == (uint32_t)(tab->n_phon + tab->n_vow) + ch_phoneme_expand_count());
     /* the pronunciation NRPN's dictionary selectors, pinned (the IPA dictionary
-     * carries the canonical index itself — so it must fit the 7-bit payload) */
-    CHECK(CHIMERA_NRPN_DICTIONARY_IPA == 73);
+     * carries the SHIFTED payload — the canonical index + 1, 1..count, with the
+     * value 0 unused/invalid and never a phoneme — so the top shifted value
+     * (99) still fits the 7-bit range) */
+    CHECK(CHIMERA_NRPN_DICTIONARY_IPA == 127);
     CHECK(CHIMERA_NRPN_DICTIONARY_ARPABET == 76);
-    CHECK(n - 1 <= 127);
+    CHECK(n <= 127);
     /* every entry: the exact shared row, accepted by the resolver, reversible by
      * symbol, by its one-letter ARPAbet byte and by its canonical ID (8 checks
      * per entry, uniformly) */
@@ -2001,7 +2003,7 @@ static void scenario_catalog99(void)
         CHECK(chimera_phoneme_index_for_arpabet_value((uint32_t)CANON[i].value) == (int32_t)i);
     /* the canonical-ID column: its own nonzero/unique/reverse contract, kept
      * separate from the NRPN wire values above (the IDs never travel the
-     * pronunciation NRPN; the dictionary payloads stay index/byte) */
+     * pronunciation NRPN; the dictionary payloads stay index+1/byte) */
     {
         int zero_id = 0, dup_id = 0;
         for (i = 0; i < n; i++) {

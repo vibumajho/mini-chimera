@@ -81,8 +81,8 @@ public enum MiniChimeraParameterCatalog {
     public static let engineDefinitions: [Definition] = makeEngineDefinitions()
 
     /// The pronunciation parameter (`0x8000`): indexed `0...98`, default
-    /// 0 (row 0, "ɑ (A)"), with the 99 IPA (X-SAMPA) labels as value
-    /// strings.
+    /// 0 (row 0, "ɑ (A)"), with the 99 IPA (X-SAMPA) labels as the value
+    /// strings of the rows.
     public static let pronunciation: Definition = makePronunciationDefinition()
 
     /// The master gain parameter (`0x8001`): linear `0...2`,
@@ -176,9 +176,10 @@ public enum MiniChimeraParameterCatalog {
     }
 
     private static func makePronunciationDefinition() -> Definition {
-        // The AU's native pronunciation labels: canonical Unicode IPA
-        // followed by the ASCII X-SAMPA in parentheses, e.g. "ɑ (A)",
-        // "tʃ (tS)", "ɚ (@`)" — hosts render these with their own fonts.
+        // The AU's native pronunciation labels: for the rows 0...98, the
+        // canonical Unicode IPA followed by the ASCII X-SAMPA in
+        // parentheses, e.g. "ɑ (A)", "tʃ (tS)", "ɚ (@`)" — hosts render
+        // these with their own fonts.
         let labels = Pronunciation.allCases.map(\.valueLabel)
         return Definition(
             id: pronunciationAddress,

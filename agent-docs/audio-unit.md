@@ -76,38 +76,49 @@ a voice sounds transitions its articulation to the new phoneme at the event's
 sample offset while preserving pitch, amplitude, and note state; a silent
 selection arms the next voice start. Explicit UI selection emits the complete
 transaction once through the host's MIDI-output callback and records a discrete
-automation gesture. MIDI transport is deliberately event-list-only: input
-selector `0x0107` and output property `63`, using MIDI-1.0 UMP. There is no
-legacy byte/packet-list transport. Note handling includes last-note priority,
-retrigger/resume, velocity level, per-channel pitch bend and sustain, and panic
-controllers. UI preview retains the sequenced-note stack and never opens an
-audio device in the component.
+automation gesture. Preview note-on/off, microtonal bend updates, and
+cancellation cleanup also use that output; their
+wire contract is specified in [`midi-output.md`](midi-output.md). MIDI transport
+is deliberately event-list-only: input selector `0x0107` and output property
+`63`, using MIDI-1.0 UMP. Property `47` advertises the output stream, and host
+protocol properties accept MIDI 1.0 or 2.0 while the AU continues to emit MIDI
+1.0 for host-side conversion. Note handling includes last-note priority, retrigger/resume, velocity level,
+per-channel pitch bend and sustain, and panic controllers. UI preview retains
+the sequenced-note stack and never opens an audio device in the component.
 
 ## Verification snapshot
 
-- `just build` and `zig build plugin-ui` passed. No interactive startup or
-  listening test was performed in this round.
-- `just test`: 17/17 engine scenarios, 3882/3882 checks, 4.78 s wall time.
-  The exhaustive `catalog99` scenario took 0.00 s and `play99` took
-  3.75 s; every scenario stayed below the runner's 20 s timeout.
-- `just test-virtual-midi`: 11/11 standalone protocol/parser/queue/voicing
-  scenarios, 203/203 checks, 0.01 s wall time.
+- `just build` and `just au` passed. No interactive startup, listening test, or
+  Logic Pro recording test was performed in this round.
+- `just test`: 17/17 engine scenarios, 3882/3882 checks, 4.80 s wall time.
+  The exhaustive `catalog99` scenario took 0.01 s and `play99` took 3.78 s;
+  the slowest scenario was `determinism` at 4.77 s, and every scenario stayed
+  below the runner's 20 s timeout.
+- `just test-virtual-midi`: 22/22 standalone protocol/parser/queue/voicing,
+  parameter-CC, pronunciation-output, and preview-output scenarios, 535/535
+  checks in 0.03 s, plus 100/100 real-engine integration checks covering audible
+  ordinary notes, preview echo suppression, initial-phoneme replay, and timed
+  preview phases. The combined recipe took 0.62 s wall time.
 - `just test-bridge`: 7/7 bridge scenarios, 248/248 checks, including
-  concurrent queue and snapshot checks, 0.01 s wall time.
-- `just test-swift`: 221/221 tests, including dictionary-based NRPN,
+  concurrent queue and snapshot checks, 0.02 s wall time.
+- `just test-swift`: 257/257 tests, including dictionary-based NRPN,
   all-99-row C/Swift canonical-ID and wire-value checks, dictionary removal,
   explicit non-MPE metadata, version-2 state, resampling, ramped automation,
-  parameter gestures, mid-note phoneme
-  transitions, component callbacks, event-list MIDI, and two visible views
-  followed by a hidden stop check. The final parallel validation group took
-  2.74 s wall time. The SwiftPM package root is `SwiftPackages/MiniChimera/`
-  (`swift test --package-path SwiftPackages/MiniChimera`, native build system
-  — the toolchain's default swiftbuild system would hoist the manifest to a
-  workspace root and build there instead).
-- `just test-component-host`: 87/87 checks through the real built component and
+  parameter gestures, mid-note phoneme transitions, component callbacks,
+  event-list MIDI, preview-note conversion and cleanup, transport refusal
+  recovery, host protocol negotiation, and two visible views followed by a
+  hidden stop check. The final parallel validation took 2.42 s wall time. The
+  SwiftPM package root is `SwiftPackages/MiniChimera/` (`swift test --package-path
+  SwiftPackages/MiniChimera`, native build system — the toolchain's default
+  swiftbuild system would hoist the manifest to a workspace root and build
+  there instead).
+- `just test-component-host`: 94/94 checks through the real built component and
   Core Audio APIs, including IPA and ARPAbet dictionary NRPN input, audible
-  notes, no MIDI echo, version-2 state restore, and Cocoa UI discovery. The host
-  scenario took 0.31 s. No installation was needed.
+  notes, no MIDI echo, version-2 state restore, host protocol negotiation,
+  and Cocoa UI discovery. The host scenario took 0.34 s. No installation was needed.
+- A temporary CoreMIDI smoke executable created the standalone destination and
+  source, sent note-on/off through the source, and disposed them successfully
+  in 0.34 s. It was built outside the repository and required no MIDI hardware.
 - `just au`: production component build and ad-hoc signature verification
   passed. `just au-verify` passed. The Mach-O minimum is macOS 14.0 and the only
   exported component symbol is `_MiniChimeraComponentFactory`. The canonical

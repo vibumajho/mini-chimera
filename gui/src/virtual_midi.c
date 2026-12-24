@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (c) 2026 mini-chimera-nrpn-poc contributors
  *
- * Virtual-MIDI protocol/parser/voicing/queue logic (see virtual_midi.h for
- * the contracts). Platform-free: no CoreMIDI includes, no allocation, no IO —
+ * Virtual-MIDI protocol/parser/voicing/queue/output-planner logic (see
+ * virtual_midi.h for the contracts). Platform-free: no CoreMIDI includes, no
+ * allocation, no IO —
  * everything operates on caller-provided fixed storage, so the focused
  * scenario tests (gui/tests/test_virtual_midi.c) exercise exactly the code
  * the standalone GUI runs.
@@ -10,6 +11,7 @@
 
 #include "virtual_midi.h"
 
+#include <math.h>
 #include <string.h>
 
 _Static_assert((VM_QUEUE_CAP & (VM_QUEUE_CAP - 1)) == 0, "VM_QUEUE_CAP must be a power of two");
@@ -446,6 +448,318 @@ static vm_queue g_shared_queue;
 vm_queue *vm_queue_shared(void)
 {
     return &g_shared_queue;
+}
+
+/* ------------------------------------------- parameter CC output mapping --- */
+
+/* The fixed principal-approved mapping (see the header): engine 0..11 ->
+ * CC20..31 and 12..28 -> CC102..118, i.e. +20 on the low band and +90 on
+ * the high band. CHIMERA_PARAM_COUNT is 29 (chimera.h); this file stays
+ * engine-independent, so the bounds are pinned here. */
+int vm_param_cc(int param)
+{
+    if (param >= 0 && param <= 11)
+        return param + 20;
+    if (param >= 12 && param <= 28)
+        return param + 90;
+    return -1;
+}
+
+int vm_param_from_cc(int cc)
+{
+    if (cc >= 20 && cc <= 31)
+        return cc - 20;
+    if (cc >= 102 && cc <= 118)
+        return cc - 90;
+    return -1;
+}
+
+uint8_t vm_param_encode(float min, float max, float value)
+{
+    const float span = max - min;
+    if (!(span > 0.0f))
+        return 0; /* degenerate range: only min exists */
+    float norm = (value - min) / span;
+    if (!(norm > 0.0f))
+        return 0; /* below range or NaN: clamp to min's byte */
+    if (norm > 1.0f)
+        norm = 1.0f; /* above range: clamp to max's byte */
+    return (uint8_t)(norm * 127.0f + 0.5f); /* round half up, 0..127 */
+}
+
+float vm_param_decode(float min, float max, uint8_t value)
+{
+    if (!(max > min))
+        return min;
+    return min + ((float)value / 127.0f) * (max - min);
+}
+
+void vm_param_emit(vm_queue *out, int param, uint8_t value)
+{
+    if (out == NULL)
+        return;
+    const int cc = vm_param_cc(param);
+    if (cc < 0)
+        return; /* unmapped engine index: nothing to record */
+    (void)vm_queue_push(out, 0xB0u, (uint8_t)cc, value);
+}
+
+/* ------------------------------------------------- preview note output --- */
+
+/* round half away from zero without libm; every magnitude here is small
+ * (bend spans, 12-TET positions), so plain float arithmetic is exact */
+static int vm_round_nearest(float x)
+{
+    return (int)(x >= 0.0f ? x + 0.5f : x - 0.5f);
+}
+
+float vm_pout_exact_midi(float hz)
+{
+    return 69.0f + 12.0f * log2f(hz / 440.0f);
+}
+
+int vm_pout_quantize(float hz, uint8_t *note_out, uint16_t *bend_out)
+{
+    if (note_out == NULL || bend_out == NULL)
+        return 0;
+    if (!(hz > 0.0f))
+        return 0; /* non-finite, zero or negative: unrepresentable */
+    const float exact = vm_pout_exact_midi(hz);
+    if (!(exact > -100000.0f && exact < 100000.0f))
+        return 0; /* also rejects NaN/inf positions */
+    int note = vm_round_nearest(exact);
+    if (note < 0)
+        note = 0;
+    if (note > 127)
+        note = 127;
+    /* the exact position's offset from the chosen note, in ±2-semitone bend
+     * units (4096 per semitone): the bend range IS the representation — a
+     * raw rounded value outside 0..16383 (16384 is the exact +2 boundary)
+     * would need a clamping that changes the pitch, so the pitch is
+     * unrepresentable and is refused outright (Swift PreviewNoteMIDI
+     * parity: guard bend >= 0, bend <= 16383) */
+    const float bf = 8192.0f + (exact - (float)note) * 4096.0f;
+    const int bend = vm_round_nearest(bf);
+    if (bend < 0 || bend > 16383)
+        return 0; /* bend 16384 = the exact +2 boundary: no standards-
+                   * correct note-plus-bend representation exists */
+    *note_out = (uint8_t)note;
+    *bend_out = (uint16_t)bend;
+    return 1;
+}
+
+#define VM_POUT_BEND_CENTER 8192
+
+static void pout_cc(vm_queue *out, int cc, uint8_t value)
+{
+    (void)vm_queue_push(out, 0xB0u, (uint8_t)cc, value);
+}
+
+/* one 14-bit bend packet: LSB then MSB */
+static void pout_bend(vm_queue *out, uint16_t bend)
+{
+    (void)vm_queue_push(out, 0xE0u, (uint8_t)(bend & 0x7Fu),
+                        (uint8_t)((bend >> 7) & 0x7Fu));
+}
+
+static void pout_note_on(vm_queue *out, uint8_t note)
+{
+    (void)vm_queue_push(out, 0x90u, note, 127);
+}
+
+static void pout_note_off(vm_queue *out, uint8_t note)
+{
+    (void)vm_queue_push(out, 0x80u, note, 0);
+}
+
+/* begin (or re-begin) output at hz atomically: the bend and the note-on
+ * stage as one batch — nothing when hz is not representable (the split
+ * previewStart instead stages them separately, with the flush and recording
+ * gap between the bend and the note-on) */
+static int pout_begin(vm_pout *po, vm_queue *out, float hz)
+{
+    uint8_t note = 0;
+    if (!vm_pout_preview_stage_pitch(po, out, hz, &note))
+        return 0;
+    vm_pout_preview_stage_note(po, out, note);
+    return 1;
+}
+
+/* the exactly-once ending: note-off then bend center, only while a note is
+ * outstanding */
+static int pout_cleanup(vm_pout *po, vm_queue *out)
+{
+    if (!po->active)
+        return 0;
+    pout_note_off(out, po->note);
+    pout_bend(out, VM_POUT_BEND_CENTER);
+    po->active = 0;
+    return 1;
+}
+
+void vm_pout_init(vm_pout *po)
+{
+    if (po == NULL)
+        return;
+    memset(po, 0, sizeof *po);
+}
+
+void vm_pout_reset(vm_pout *po)
+{
+    vm_pout_init(po);
+}
+
+int vm_pout_active(const vm_pout *po)
+{
+    return po == NULL ? 0 : po->active;
+}
+
+int vm_pout_preview_start(vm_pout *po, vm_queue *out, float hz)
+{
+    if (po == NULL || out == NULL)
+        return 0;
+    (void)pout_cleanup(po, out); /* a repeated start ends the old note once */
+    return pout_begin(po, out, hz);
+}
+
+/* PHASE 1 of the standalone's accepted-preview-start OUTPUT transaction
+ * (see the header): the old note ends exactly once, then the
+ * CURRENT phoneme's canonical IPA dictionary-127 NRPN snapshot stages — the
+ * protocol's plain six-message transaction (no placeholder). The caller
+ * flushes this batch together with PHASE 2's bend and requests a
+ * recording gap (vm_recording_gap) before staging PHASE 3's note-on, so a
+ * DAW cannot record the note-on before its bend. Pure output: the caller's
+ * selection mirror and articulation are its own business. */
+int vm_pout_preview_stage_phoneme(vm_pout *po, vm_queue *out,
+                                  int phoneme_index)
+{
+    if (po == NULL || out == NULL)
+        return 0;
+    (void)vm_pout_preview_stop(po, out); /* a repeated start: the old note
+                                          * off exactly once, before
+                                          * anything new is selected */
+    return vm_pron_select(out, phoneme_index); /* 1 = a snapshot went out */
+}
+
+/* PHASE 2: the 14-bit bend WITHOUT the note-on — receivers keep
+ * their own standard ±2-semitone RPN Pitch Bend Sensitivity, so no RPN
+ * setup is sent — with the quantized note filled for PHASE 3 and the
+ * planned note/bend recorded in po. The caller flushes (with the PHASE 1
+ * snapshot batch), requests the recording gap (a DAW that reorders
+ * same-tick ON/BEND keeps the bend first), and only then stages the
+ * note-on. Nothing at all stages when hz is unrepresentable — no gap, no
+ * note. */
+int vm_pout_preview_stage_pitch(vm_pout *po, vm_queue *out, float hz,
+                                uint8_t *note_out)
+{
+    if (po == NULL || out == NULL || note_out == NULL)
+        return 0;
+    uint8_t note = 0;
+    uint16_t bend = 0;
+    if (!vm_pout_quantize(hz, &note, &bend))
+        return 0; /* unrepresentable: nothing staged, no gap, no note-on */
+    pout_bend(out, bend); /* the 14-bit bend alone; no RPN setup */
+    po->note = note; /* the PLANNED note: outstanding only at the note-on */
+    po->bend = bend;
+    *note_out = note;
+    return 1;
+}
+
+/* PHASE 3 (the last): the note-on alone — the last output of a preview
+ * start, AFTER its bend — marks the output note outstanding (echo
+ * suppression and the exactly-once endings arm here). */
+void vm_pout_preview_stage_note(vm_pout *po, vm_queue *out, uint8_t note)
+{
+    if (po == NULL || out == NULL)
+        return;
+    pout_note_on(out, note);
+    po->active = 1;
+    po->note = note;
+}
+
+int vm_pout_preview_pitch(vm_pout *po, vm_queue *out, float hz)
+{
+    if (po == NULL || out == NULL)
+        return 0;
+    uint8_t note = 0;
+    uint16_t bend = 0;
+    if (!vm_pout_quantize(hz, &note, &bend)) {
+        (void)pout_cleanup(po, out); /* left the range: end cleanly, the
+                                      * local preview keeps sounding */
+        return 0;
+    }
+    if (!po->active)
+        return pout_begin(po, out, hz); /* re-entered the range (or the first
+                                         * representable pitch of a started-
+                                         * but-silent output): fresh sequence */
+    if (note != po->note) {
+        /* nearest note changed: end the old note, then the new bend BEFORE
+         * the new note-on so recorded playback never sounds a wrong pitch */
+        pout_note_off(out, po->note);
+        if (bend != po->bend)
+            pout_bend(out, bend);
+        pout_note_on(out, note);
+        po->note = note;
+        po->bend = bend;
+        return 1;
+    }
+    if (bend != po->bend) {
+        pout_bend(out, bend); /* same note: bend-only update */
+        po->bend = bend;
+    }
+    return 1;
+}
+
+int vm_pout_preview_stop(vm_pout *po, vm_queue *out)
+{
+    if (po == NULL || out == NULL)
+        return 0;
+    return pout_cleanup(po, out);
+}
+
+/* Echo suppression for an external MIDI loop (see virtual_midi.h): only the
+ * outstanding preview note's own channel-1 note-on/off shapes are the app's
+ * own output; everything else applies. Pure and self-disarming — the arm is
+ * exactly po->active, which vm_pout_preview_stop (and every other ending)
+ * clears exactly once. */
+int vm_pout_echo_suppress(const vm_pout *po, uint8_t status, uint8_t d1)
+{
+    if (po == NULL || po->active == 0)
+        return 0; /* nothing outstanding: nothing of ours can come back */
+    const uint8_t kind = (uint8_t)(status & 0xF0u);
+    if (kind != 0x90u && kind != 0x80u)
+        return 0; /* note on/off only: CC, bend and everything else is never our note output */
+    if ((status & 0x0Fu) != 0x00u)
+        return 0; /* the output is channel 1 only: any other channel is not ours */
+    return d1 == po->note ? 1 : 0; /* a different note is not ours either */
+}
+
+/* ------------------------------------- pronunciation selection output --- */
+
+/* The canonical IPA dictionary-127 NRPN transaction a UI selection (and a
+ * preview start's snapshot) emits: the protocol's plain six-message
+ * exchange, all channel 1 (0xB0) — CC99/CC98 select pronunciation 0/0, CC6
+ * carries the IPA dictionary, CC38 applies the SHIFTED payload, and the
+ * trailing RPN Null pair deselects afterwards (a courtesy to the stream,
+ * not a terminator the decoder requires — the data applied at CC38). */
+int vm_pron_select(vm_queue *out, int index)
+{
+    /* the SHIFTED IPA payload (canonical index + 1) must stay inside the
+     * protocol's ACTUAL payload range 1..99: a receiver maps exactly those
+     * values (value-1) and nothing above, so an out-of-range index would
+     * only produce a dead transaction — never staged. The caller resolves
+     * catalog indices through the engine first, so this only guards
+     * misuse — never a partial or wrong transaction. */
+    if (out == NULL || index < 0 || index > 98)
+        return 0;
+    (void)vm_queue_push(out, 0xB0u, 99u, 0u);    /* 1 NRPN MSB — parameter 0 */
+    (void)vm_queue_push(out, 0xB0u, 98u, 0u);    /* 2 NRPN LSB — selection 0/0 */
+    (void)vm_queue_push(out, 0xB0u, 6u, 127u);   /* 3 dictionary: IPA (127) */
+    (void)vm_queue_push(out, 0xB0u, 38u, (uint8_t)(index + 1)); /* 4 the SHIFTED
+                                  * payload (canonical index + 1) applies here */
+    (void)vm_queue_push(out, 0xB0u, 101u, 127u); /* 5 RPN Null MSB */
+    (void)vm_queue_push(out, 0xB0u, 100u, 127u); /* 6 RPN Null LSB */
+    return 1;
 }
 
 /* --------------------------------------------------- MIDI 1 byte assembler --- */

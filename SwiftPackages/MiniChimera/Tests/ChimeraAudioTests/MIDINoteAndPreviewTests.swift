@@ -211,7 +211,7 @@ final class MIDINoteTests: XCTestCase {
         // A dangling half-selection with a dictionary on channel 0 does
         // not affect channel 5's decoder.
         _ = render(midiAt: [(0, MIDI.control(channel: 0), 99, 0),
-                        (0, MIDI.control(channel: 0), 6, 73)])
+                        (0, MIDI.control(channel: 0), 6, 127)])
         XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.iy.rawValue))
         // Channel 5's decoder still works afterwards.
         let second = Fixture.nrpnStream(for: .uw, channel: 5)
@@ -244,7 +244,8 @@ final class MIDINoteTests: XCTestCase {
         let after = engine.mirroredSelection()
         XCTAssertEqual(after.phonemeIndex, before.phonemeIndex)
         // Channel 15's decoder is live and independent: a fresh
-        // selection there (no RPN Null) applies through it alone.
+        // selection there (no RPN Null) applies through it alone. The
+        // transaction's four applying messages are indices 0...3.
         let reselect = Pronunciation.ey
         let reselectEvents = PronunciationNRPN.messages(for: reselect, channel: 15)[0..<4].map {
             (0, $0.status, $0.controller, $0.value)
@@ -275,8 +276,8 @@ final class MIDINoteTests: XCTestCase {
 }
 
 /// The pronunciation NRPN exchange: incoming selection never echoes, and
-/// the explicit UI send emits exactly the six messages at the block
-/// timestamp.
+/// the explicit UI send emits exactly the six-message transaction at the
+/// block timestamp.
 final class NRPNEchoTests: XCTestCase {
     private var engine: ChimeraRenderEngine!
     private var time: AUEventSampleTime = 0
@@ -321,22 +322,36 @@ final class NRPNEchoTests: XCTestCase {
     func testUnknownDictionaryAndValueAreIgnored() {
         // An unknown dictionary ID or an unknown value in a known one
         // does not select or deselect: the selection and the stored CC6
-        // survive both. IY: IPA dictionary value 10.
-        renderMIDI([(0xB0, 99, 0), (0xB0, 98, 0), (0xB0, 6, 73), (0xB0, 38, 10)])
+        // survive both. IY: IPA dictionary value 11 (raw index 10 + 1).
+        renderMIDI([(0xB0, 99, 0), (0xB0, 98, 0), (0xB0, 6, 127), (0xB0, 38, 11)])
         let before = engine.mirroredSelection()
         XCTAssertEqual(before.phonemeIndex, UInt32(Pronunciation.iy.rawValue))
-        // 99 is no IPA dictionary wire value: ignored, dictionary retained.
-        renderMIDI([(0xB0, 38, 99)])
+        // 100 is beyond the shifted IPA row values: ignored, dictionary
+        // retained.
+        renderMIDI([(0xB0, 38, 100)])
         let after = engine.mirroredSelection()
         XCTAssertEqual(after.phonemeIndex, before.phonemeIndex)
         XCTAssertEqual(after.generation, before.generation)
         // The still-active selection keeps applying: the stored
         // dictionary serves IY's value again.
-        renderMIDI([(0xB0, 38, 10)])
+        renderMIDI([(0xB0, 38, 11)])
         XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.iy.rawValue))
+        // The IPA dictionary's unused zero (0) is a no-op on replay:
+        // it never selects row 0 and never disturbs the selection.
+        renderMIDI([(0xB0, 38, 0)])
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex,
+                       UInt32(Pronunciation.iy.rawValue), "the unused zero selects nothing")
+        XCTAssertEqual(engine.mirroredSelection().generation,
+                       after.generation, "and bumps no mirror generation")
+        // An unknown dictionary (0) replayed under the still-stored
+        // selection: CC6 = 0 replaces the stored dictionary with the
+        // unknown 0, and CC38 = 0 is ignored.
+        renderMIDI([(0xB0, 6, 0), (0xB0, 38, 0)])
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex,
+                       UInt32(Pronunciation.iy.rawValue), "dictionary 0 / value 0 is a no-op")
         // A newer CC6 with an unknown dictionary (75) replaces the stored
         // one: its CC38s select nothing, and neither rolls back.
-        renderMIDI([(0xB0, 6, 75), (0xB0, 38, 10)])
+        renderMIDI([(0xB0, 6, 75), (0xB0, 38, 11)])
         XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.iy.rawValue))
         // A known dictionary restores decoding — the ARPAbet one carries
         // IY's original one-letter byte 'i' (105).
@@ -351,7 +366,8 @@ final class NRPNEchoTests: XCTestCase {
         time = blockTimestamp
         let result = Driver.render(engine, frames: 256, timestamp: &time, midiCollector: collector)
         XCTAssertEqual(result.status, noErr)
-        XCTAssertEqual(collector.count, 6, "exactly one six-message emission")
+        XCTAssertEqual(collector.count, 6,
+                       "exactly one six-message emission")
         XCTAssertEqual(collector.entries.map(\.message), PronunciationNRPN.messages(for: .uw, channel: 3))
         XCTAssertTrue(collector.entries.allSatisfy { $0.sampleTime == blockTimestamp },
                       "emitted at the current block timestamp")
@@ -363,6 +379,37 @@ final class NRPNEchoTests: XCTestCase {
         let result = Driver.render(engine, frames: 128, timestamp: &time, midiCollector: nil)
         XCTAssertEqual(result.status, noErr)
         XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.ao.rawValue))
+    }
+
+    /// Replaying the kernel's own emitted stream back into the engine is
+    /// safe: the unused zero value and unknown dictionaries are no-ops —
+    /// never selecting AA, never bumping the mirror — and only valid
+    /// transactions select.
+    func testReplayedEmissionAppliesExactlyItsSelections() {
+        let collector = CollectingEmitter()
+        XCTAssertTrue(engine.enqueueSelectedPhoneme(.uw, emitMIDI: true, channel: 0))
+        _ = Driver.render(engine, frames: 256, timestamp: &time, midiCollector: collector)
+        XCTAssertEqual(collector.count, 6)
+        let emitted = collector.entries.map { entry in
+            (status: entry.message.status, d1: entry.message.controller, d2: entry.message.value)
+        }
+
+        // Replay the exact recorded stream: it selects UW exactly once,
+        // one generation bump, and nothing sounds mid-way (a selection
+        // never emits).
+        let replay = CollectingEmitter()
+        renderMIDI(emitted, collector: replay)
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.uw.rawValue))
+        XCTAssertEqual(engine.mirroredSelection().generation, 1)
+        XCTAssertEqual(replay.count, 0, "a replayed stream never echoes")
+        // The AAA hazard: a lone unknown-dictionary payload or an unused
+        // zero CC38 can never move the selection to row 0.
+        let before = engine.mirroredSelection()
+        renderMIDI([(0xB0, 99, 0), (0xB0, 98, 0), (0xB0, 6, 0), (0xB0, 38, 0)])
+        renderMIDI([(0xB0, 38, 0)])
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex,
+                       before.phonemeIndex, "dictionary 0 / value 0 never selects AA")
+        XCTAssertEqual(engine.mirroredSelection().generation, before.generation)
     }
 
     func testHostParameterSelectionNeverEmits() {

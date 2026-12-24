@@ -14,8 +14,9 @@ final class NRPNTests: XCTestCase {
         MIDIChannelVoiceMessage(status: status, controller: controller, value: value)
     }
 
-    /// The canonical six-message exchange (selection, dictionary, value,
-    /// RPN Null pair) under the given dictionary (default: IPA).
+    /// The canonical pronunciation NRPN transaction (selection,
+    /// dictionary, value, RPN Null pair) under the given dictionary
+    /// (default: IPA).
     private func stream(for phoneme: Pronunciation,
                         dictionary: PronunciationDictionary = .ipa,
                         channel: UInt8 = 0) -> [MIDIChannelVoiceMessage] {
@@ -47,26 +48,28 @@ final class NRPNTests: XCTestCase {
     // MARK: encoder
 
     /// The exact six messages for one phoneme, in protocol order:
-    /// 99=0, 98=0, 6=dictionary ID, 38=dictionary-local value, then the
-    /// RPN Null pair. The IPA dictionary (default) carries the raw
-    /// catalog index (`ipaValue`, not the canonical `id`); the ARPABET
-    /// dictionary carries the original one-letter byte.
+    /// CC99=0, CC98=0, CC6=dictionary ID, CC38=dictionary-local value,
+    /// then the RPN Null pair. The IPA dictionary (default) carries the
+    /// shifted raw catalog index (`ipaValue` = raw index + 1, not the
+    /// canonical `id`); the ARPABET dictionary carries the original
+    /// one-letter byte.
     func testEncoderEmitsExactBytesInProtocolOrder() {
-        // ɑ (row 0) through the IPA dictionary: CC6 73, CC38 0.
+        // ɑ (row 0) through the IPA dictionary: CC6 127, CC38 1.
         XCTAssertEqual(PronunciationNRPN.messages(for: .aa, channel: 0), [
             MIDIChannelVoiceMessage(status: 0xB0, controller: 99, value: 0),
             MIDIChannelVoiceMessage(status: 0xB0, controller: 98, value: 0),
-            MIDIChannelVoiceMessage(status: 0xB0, controller: 6, value: 73),
-            MIDIChannelVoiceMessage(status: 0xB0, controller: 38, value: 0),
+            MIDIChannelVoiceMessage(status: 0xB0, controller: 6, value: 127),
+            MIDIChannelVoiceMessage(status: 0xB0, controller: 38, value: 1),
             MIDIChannelVoiceMessage(status: 0xB0, controller: 101, value: 0x7F),
             MIDIChannelVoiceMessage(status: 0xB0, controller: 100, value: 0x7F),
         ])
-        // IY (row 10) through the IPA dictionary: CC38 10.
+        // IY (row 10) through the IPA dictionary: the CC38 is 11.
         let iyIPA = PronunciationNRPN.messages(for: .iy, channel: 0)
-        XCTAssertEqual(iyIPA[2].value, 73)
-        XCTAssertEqual(iyIPA[3].value, 10)
+        XCTAssertEqual(iyIPA.count, 6)
+        XCTAssertEqual(iyIPA[2].value, 127)
+        XCTAssertEqual(iyIPA[3].value, 11)
         // IY through the ARPABET dictionary: CC6 76, CC38 'i' (105) —
-        // the original one-letter byte.
+        // the original one-letter byte, unchanged by the IPA shift.
         let iyArpabet = PronunciationNRPN.messages(for: .iy, dictionary: .arpabet, channel: 0)
         XCTAssertEqual(iyArpabet[2].value, 76)
         XCTAssertEqual(iyArpabet[3].value, UInt8(ascii: "i"))
@@ -75,10 +78,9 @@ final class NRPNTests: XCTestCase {
                        UInt8(ascii: "R"))
         // Only CC6/CC38 differ between the dictionaries.
         XCTAssertEqual(iyIPA.map(\.controller), iyArpabet.map(\.controller))
-        XCTAssertEqual(iyIPA[0], iyArpabet[0])
-        XCTAssertEqual(iyIPA[1], iyArpabet[1])
-        XCTAssertEqual(iyIPA[4], iyArpabet[4])
-        XCTAssertEqual(iyIPA[5], iyArpabet[5])
+        for index in 0..<6 where index != 2 && index != 3 {
+            XCTAssertEqual(iyIPA[index], iyArpabet[index], "message \(index)")
+        }
     }
 
     /// The no-dictionary call is exactly the IPA-dictionary call: the
@@ -91,12 +93,14 @@ final class NRPNTests: XCTestCase {
         }
     }
 
-    /// Every phoneme's CC6/CC38 pair carries its dictionary-local value.
+    /// Every phoneme's CC6/CC38 pair carries its dictionary-local
+    /// value.
     func testEncoderCarriesEveryDictionaryLocalValue() {
         for phoneme in Pronunciation.allCases {
             let messages = PronunciationNRPN.messages(for: phoneme, channel: 0)
+            XCTAssertEqual(messages.count, 6)
             XCTAssertEqual(messages[2].controller, 6)
-            XCTAssertEqual(messages[2].value, 73)
+            XCTAssertEqual(messages[2].value, 127)
             XCTAssertEqual(messages[3].controller, 38)
             XCTAssertEqual(messages[3].value, phoneme.ipaValue, "\(phoneme.ipa)")
         }
@@ -114,7 +118,7 @@ final class NRPNTests: XCTestCase {
             XCTAssertEqual(messages.map(\.status), Array(repeating: 0xB0 | channel, count: 6))
             XCTAssertEqual(messages.map(\.controller), [99, 98, 6, 38, 101, 100])
             XCTAssertEqual(messages.map(\.value),
-                           [0, 0, 73, Pronunciation.zh.ipaValue, 127, 127])
+                           [0, 0, 127, Pronunciation.zh.ipaValue, 127, 127])
         }
     }
 
@@ -147,15 +151,16 @@ final class NRPNTests: XCTestCase {
 
     /// The encoder's own output decodes for every phoneme on channels 0
     /// and a per-row varying channel — the exhaustive round-trip through
-    /// BOTH dictionaries.
+    /// BOTH dictionaries. The phoneme applies at the transaction's CC38.
     func testEncoderOutputDecodesExhaustively() {
         for (index, phoneme) in Pronunciation.allCases.enumerated() {
             for channel in [UInt8(0), UInt8(index % 16)] {
                 let decoded = results(stream(for: phoneme, channel: channel))
                 XCTAssertEqual(decoded.count, 6)
-                XCTAssertEqual(decoded[0], nil, "\(phoneme.ipa) ch\(channel)")
-                XCTAssertEqual(decoded[1], nil)
-                XCTAssertEqual(decoded[2], nil)
+                for position in 0..<6 where position != 3 {
+                    XCTAssertEqual(decoded[position], nil,
+                                   "\(phoneme.ipa) ch\(channel) message \(position)")
+                }
                 XCTAssertEqual(decoded[3], phoneme, "the phoneme applies at the CC38 event")
                 XCTAssertEqual(decoded[4], nil)
                 XCTAssertEqual(decoded[5], nil)
@@ -180,6 +185,31 @@ final class NRPNTests: XCTestCase {
             XCTAssertNil(decoded[4])
             XCTAssertNil(decoded[5], "the trailing Null deselects without decoding")
         }
+    }
+
+    // MARK: unused and unknown values
+
+    /// A stray CC38 = 0 under a still-stored IPA dictionary is the
+    /// unused zero value: it never selects row 0 (AA), and the stored
+    /// dictionary survives for the next valid value.
+    func testIPAValueZeroIsUnusedEvenUnderAStoredDictionary() {
+        var decoder = PronunciationDecoder()
+        for message in selectionAndDictionary(.ipa) {
+            XCTAssertNil(decoder.consume(message))
+        }
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy)
+        XCTAssertNil(decoder.consume(cc(38, 0)),
+                     "CC38 = 0 under the IPA dictionary is unused, never AA")
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy,
+                       "the stored dictionary still serves the valid value after the unused zero")
+        // Dictionary 0 is unknown: its CC38s select nothing either.
+        XCTAssertNil(decoder.consume(cc(6, 0)))
+        XCTAssertNil(decoder.consume(cc(38, 0)), "dictionary 0 / value 0 selects nothing")
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.iy.ipaValue)),
+                     "and an unknown dictionary never applies")
+        XCTAssertNil(decoder.consume(cc(6, 127)))
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy,
+                       "a known dictionary restores decoding")
     }
 
     // MARK: data applies without the RPN Null
@@ -218,7 +248,7 @@ final class NRPNTests: XCTestCase {
         let full = stream(for: .er, channel: 4)
         XCTAssertNil(decoder.consume(full[0])) // CC99 = 0
         XCTAssertNil(decoder.consume(full[1])) // CC98 = 0
-        XCTAssertNil(decoder.consume(full[2])) // CC6 = 73 (IPA)
+        XCTAssertNil(decoder.consume(full[2])) // CC6 = 127 (IPA)
         XCTAssertEqual(decoder.consume(full[3]), .er) // applied at this event's offset
         XCTAssertNil(decoder.consume(full[4])) // RPN null MSB
         XCTAssertNil(decoder.consume(full[5])) // RPN null LSB
@@ -253,23 +283,23 @@ final class NRPNTests: XCTestCase {
     /// silent.
     func testCC38RequiresSelectionThenDictionary() {
         var decoder = PronunciationDecoder()
-        XCTAssertNil(decoder.consume(cc(38, 10))) // no selection at all
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.iy.ipaValue))) // no selection at all
         XCTAssertNil(decoder.consume(cc(99, 0))) // selection opened, LSB missing
-        XCTAssertNil(decoder.consume(cc(38, 10)))
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.iy.ipaValue)))
         XCTAssertNil(decoder.consume(cc(98, 0))) // selected, dictionary missing
-        XCTAssertNil(decoder.consume(cc(38, 10)))
-        XCTAssertNil(decoder.consume(cc(6, 73))) // CC6 = the IPA dictionary
-        XCTAssertEqual(decoder.consume(cc(38, 10)), .iy)
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.iy.ipaValue)))
+        XCTAssertNil(decoder.consume(cc(6, 127))) // CC6 = the IPA dictionary
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy)
     }
 
     func testPreSelectionCC6IsIgnored() {
         var decoder = PronunciationDecoder()
-        XCTAssertNil(decoder.consume(cc(6, 73))) // CC6 before any selection
+        XCTAssertNil(decoder.consume(cc(6, 127))) // CC6 before any selection
         XCTAssertNil(decoder.consume(cc(99, 0)))
         XCTAssertNil(decoder.consume(cc(98, 0)))
-        XCTAssertNil(decoder.consume(cc(38, 10))) // stale CC6 must not count
-        XCTAssertNil(decoder.consume(cc(6, 73)))
-        XCTAssertEqual(decoder.consume(cc(38, 10)), .iy)
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.iy.ipaValue))) // stale CC6 must not count
+        XCTAssertNil(decoder.consume(cc(6, 127)))
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy)
     }
 
     /// An unknown value in a known dictionary is ignored: no result, and
@@ -280,10 +310,12 @@ final class NRPNTests: XCTestCase {
         for message in selectionAndDictionary(.ipa) {
             XCTAssertNil(decoder.consume(message))
         }
-        XCTAssertEqual(decoder.consume(cc(38, 10)), .iy)
-        // 99 is no IPA dictionary wire value (raw index 0...98).
-        XCTAssertNil(decoder.consume(cc(38, 99)), "an unknown IPA value never selects")
-        XCTAssertEqual(decoder.consume(cc(38, 10)), .iy,
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy)
+        // 100 is beyond the shifted IPA row values (1...99), and 0 is
+        // unused: neither selects anything.
+        XCTAssertNil(decoder.consume(cc(38, 100)), "an unknown IPA value never selects")
+        XCTAssertNil(decoder.consume(cc(38, 0)), "the IPA dictionary's unused zero never selects")
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy,
                        "the stored dictionary still serves the valid value")
         // In the ARPAbet dictionary, '0' (48) is no one-letter byte.
         XCTAssertNil(decoder.consume(cc(6, 76)))
@@ -302,36 +334,36 @@ final class NRPNTests: XCTestCase {
         for message in selectionAndDictionary(.ipa) {
             XCTAssertNil(decoder.consume(message))
         }
-        XCTAssertEqual(decoder.consume(cc(38, 10)), .iy)
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy)
         XCTAssertNil(decoder.consume(cc(6, 75))) // 75: no such dictionary
-        XCTAssertNil(decoder.consume(cc(38, 10)), "an unknown dictionary never selects")
-        XCTAssertNil(decoder.consume(cc(38, 10)), "and stays silent on repeats")
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), "an unknown dictionary never selects")
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), "and stays silent on repeats")
         XCTAssertNil(decoder.consume(cc(38, UInt8(ascii: "i"))),
                      "values of other dictionaries do not leak through either")
-        XCTAssertNil(decoder.consume(cc(38, 10)))
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.iy.ipaValue)))
         // The selection survived; a known CC6 restores decoding.
         XCTAssertNil(decoder.consume(cc(6, 76)))
         XCTAssertEqual(decoder.consume(cc(38, UInt8(ascii: "i"))), .iy,
                        "a later known dictionary decodes again")
-        XCTAssertNil(decoder.consume(cc(6, 73)))
-        XCTAssertEqual(decoder.consume(cc(38, 10)), .iy,
+        XCTAssertNil(decoder.consume(cc(6, 127)))
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy,
                        "and switching back to IPA decodes its values")
     }
 
     func testForeignNRPNSelectionsNeverDecode() {
         // A different NRPN parameter ID must never decode, even with our data.
-        XCTAssertNil(lastResult([cc(99, 42), cc(98, 7), cc(6, 73), cc(38, 10)]))
+        XCTAssertNil(lastResult([cc(99, 42), cc(98, 7), cc(6, 127), cc(38, Pronunciation.iy.ipaValue)]))
         // Our MSB with a foreign LSB is not our parameter.
-        XCTAssertNil(lastResult([cc(99, 0), cc(98, 1), cc(6, 73), cc(38, 10)]))
+        XCTAssertNil(lastResult([cc(99, 0), cc(98, 1), cc(6, 127), cc(38, Pronunciation.iy.ipaValue)]))
         // A foreign MSB after a valid selection deselects.
         var decoder = PronunciationDecoder()
         for message in selectionAndDictionary(.ipa) {
             XCTAssertNil(decoder.consume(message))
         }
-        XCTAssertEqual(decoder.consume(cc(38, 0)), .aa)
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.aa.ipaValue)), .aa)
         XCTAssertNil(decoder.consume(cc(99, 3))) // another NRPN selection opens
         XCTAssertNil(decoder.consume(cc(98, 0)))
-        XCTAssertNil(decoder.consume(cc(38, 0))) // the stored dictionary was reset
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.aa.ipaValue))) // the stored dictionary was reset
     }
 
     // MARK: decoder — cancellation and reset
@@ -344,11 +376,11 @@ final class NRPNTests: XCTestCase {
         for message in selectionAndDictionary(.ipa) {
             XCTAssertNil(decoder.consume(message))
         }
-        XCTAssertEqual(decoder.consume(cc(38, 0)), .aa)
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.aa.ipaValue)), .aa)
         XCTAssertNil(decoder.consume(cc(101, 127)))
-        XCTAssertEqual(decoder.consume(cc(38, 0)), .aa, "null not yet complete")
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.aa.ipaValue)), .aa, "null not yet complete")
         XCTAssertNil(decoder.consume(cc(100, 127)))
-        XCTAssertNil(decoder.consume(cc(38, 0)), "the selection ended with the pair")
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.aa.ipaValue)), "the selection ended with the pair")
 
         // Reversed order: 100 then 101.
         var reversed = PronunciationDecoder()
@@ -365,12 +397,12 @@ final class NRPNTests: XCTestCase {
 
     func testOtherRPNSelectionDeselectsNRPN() {
         // A real RPN parameter (MSB != 127) deselects outright.
-        XCTAssertNil(lastResult(selectionAndDictionary(.ipa) + [cc(38, 0), cc(101, 0), cc(38, 0)]))
+        XCTAssertNil(lastResult(selectionAndDictionary(.ipa) + [cc(38, Pronunciation.aa.ipaValue), cc(101, 0), cc(38, Pronunciation.aa.ipaValue)]))
         // A real RPN LSB != 127 deselects too.
-        XCTAssertNil(lastResult(selectionAndDictionary(.ipa) + [cc(38, 0), cc(100, 64), cc(38, 0)]))
+        XCTAssertNil(lastResult(selectionAndDictionary(.ipa) + [cc(38, Pronunciation.aa.ipaValue), cc(100, 64), cc(38, Pronunciation.aa.ipaValue)]))
         // After deselecting, a fresh full block decodes again.
-        XCTAssertEqual(lastResult(selectionAndDictionary(.ipa) + [cc(38, 0), cc(101, 0), cc(100, 5)]
-            + selectionAndDictionary(.ipa) + [cc(38, 0)]), .aa)
+        XCTAssertEqual(lastResult(selectionAndDictionary(.ipa) + [cc(38, Pronunciation.aa.ipaValue), cc(101, 0), cc(100, 5)]
+            + selectionAndDictionary(.ipa) + [cc(38, Pronunciation.aa.ipaValue)]), .aa)
     }
 
     /// A fresh 0/0 selection clears any stale CC6 from an earlier one.
@@ -386,8 +418,8 @@ final class NRPNTests: XCTestCase {
         XCTAssertNil(decoder.consume(cc(98, 0)))
         XCTAssertNil(decoder.consume(cc(38, UInt8(ascii: "i"))),
                      "the stale ARPAbet dictionary no longer serves")
-        XCTAssertNil(decoder.consume(cc(6, 73)))
-        XCTAssertEqual(decoder.consume(cc(38, 10)), .iy)
+        XCTAssertNil(decoder.consume(cc(6, 127)))
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.iy.ipaValue)), .iy)
     }
 
     func testStaleRPNNullHalfCannotTerminateNewSelection() {
@@ -399,11 +431,11 @@ final class NRPNTests: XCTestCase {
         for message in selectionAndDictionary(.ipa) {
             XCTAssertNil(decoder.consume(message)) // new valid transaction
         }
-        XCTAssertEqual(decoder.consume(cc(38, 0)), .aa, "decodes normally")
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.aa.ipaValue)), .aa, "decodes normally")
         XCTAssertNil(decoder.consume(cc(100, 127))) // single fresh half: not a Null
-        XCTAssertEqual(decoder.consume(cc(38, 0)), .aa, "the selection survives it")
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.aa.ipaValue)), .aa, "the selection survives it")
         XCTAssertNil(decoder.consume(cc(101, 127))) // only a fresh complete pair ends it
-        XCTAssertNil(decoder.consume(cc(38, 0))) // cleared
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.aa.ipaValue))) // cleared
     }
 
     func testNewSelectionVoidsReversedPartialNull() {
@@ -416,9 +448,9 @@ final class NRPNTests: XCTestCase {
             XCTAssertNil(decoder.consume(message))
         }
         XCTAssertNil(decoder.consume(cc(101, 127)), "the stale LSB must not complete")
-        XCTAssertEqual(decoder.consume(cc(38, 0)), .aa, "the selection survives")
+        XCTAssertEqual(decoder.consume(cc(38, Pronunciation.aa.ipaValue)), .aa, "the selection survives")
         XCTAssertNil(decoder.consume(cc(100, 127))) // fresh pair completes
-        XCTAssertNil(decoder.consume(cc(38, 0))) // cleared
+        XCTAssertNil(decoder.consume(cc(38, Pronunciation.aa.ipaValue))) // cleared
     }
 
     func testDecoderIsStatelessAcrossFreshInstances() {
@@ -428,9 +460,9 @@ final class NRPNTests: XCTestCase {
         for message in selectionAndDictionary(.ipa) {
             XCTAssertNil(warmedUp.consume(message))
         }
-        XCTAssertEqual(warmedUp.consume(cc(38, 0)), .aa)
+        XCTAssertEqual(warmedUp.consume(cc(38, Pronunciation.aa.ipaValue)), .aa)
         var fresh = PronunciationDecoder()
-        XCTAssertNil(fresh.consume(cc(38, 0)))
+        XCTAssertNil(fresh.consume(cc(38, Pronunciation.aa.ipaValue)))
     }
 
     // MARK: per-channel decoder state
@@ -442,11 +474,12 @@ final class NRPNTests: XCTestCase {
         var decoders = [PronunciationDecoder](repeating: PronunciationDecoder(), count: 16)
         let phonemes = Pronunciation.allCases
         // Each channel selects a distinct phoneme through its own
-        // nibbled stream — selection, CC6 and the applying CC38 only,
-        // WITHOUT the trailing RPN Null pair, so every channel stays
-        // selected with its dictionary armed afterwards. Channels
-        // alternate dictionaries; a row the dictionary cannot encode
-        // (ARPABET with an IPA-only row) is skipped.
+        // nibbled stream — the transaction's four applying messages
+        // (indices 0...3: CC99, CC98, CC6 and the applying CC38), WITHOUT
+        // the trailing RPN Null pair, so every channel stays selected
+        // with its dictionary armed afterwards. Channels alternate
+        // dictionaries; a row the dictionary cannot encode (ARPABET with
+        // an IPA-only row) is skipped.
         for channel: UInt8 in 0...15 {
             let phoneme = phonemes[(Int(channel) * 7 + 3) % phonemes.count]
             let dictionary: PronunciationDictionary = channel % 2 == 0 ? .ipa : .arpabet
@@ -466,7 +499,7 @@ final class NRPNTests: XCTestCase {
         // channel's decoder never sees the foreign stream.
         let hostile: [MIDIChannelVoiceMessage] = [
             cc(99, 5, status: 0xB3), cc(98, 9, status: 0xB3),
-            cc(6, 73, status: 0xB3), cc(38, 10, status: 0xB3),
+            cc(6, 127, status: 0xB3), cc(38, 11, status: 0xB3),
         ]
         for message in hostile {
             XCTAssertNil(decoders[3].consume(message),
@@ -482,7 +515,7 @@ final class NRPNTests: XCTestCase {
                 cc(38, value, status: 0xB0 | channel)), phoneme,
                 "channel \(channel)'s selection survived channel 3's foreign stream")
         }
-        XCTAssertNil(decoders[3].consume(cc(38, 10, status: 0xB3)),
+        XCTAssertNil(decoders[3].consume(cc(38, 11, status: 0xB3)),
                      "channel 3 alone was deselected by the foreign NRPN")
     }
 }

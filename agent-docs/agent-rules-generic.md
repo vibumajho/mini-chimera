@@ -14,6 +14,12 @@ so that the principal can confirm or correct each one.
 
 ## The principal's words
 
+### Identities, names, and codes/numbers are decided by the principal
+
+Before choosing, assigning, or changing an identity (for example, a Manufacturer ID or a name) or a
+code/number (for example, a protocol dictionary, controller, sentinel, or parameter value), ask the
+principal. Do not make these decisions unilaterally, even when a default or precedent seems obvious.
+
 ### A contradiction in the principal's words is reported, never resolved alone
 
 When the principal's instructions contradict each other, within one message or across messages,

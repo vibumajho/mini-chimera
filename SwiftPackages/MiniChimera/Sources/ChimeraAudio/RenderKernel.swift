@@ -84,10 +84,19 @@ extension ChimeraRenderEngine {
     ///     for engine parameters, its end index at the ramp's end for
     ///     pronunciation), continuing exactly across blocks.
     ///   - midiEmitter: called synchronously, on the realtime thread, for
-    ///     the six-message pronunciation NRPN of an explicit UI
-    ///     `selectPhoneme` send, at the current block timestamp. The
-    ///     closure must be realtime-safe; incoming NRPN and host parameter
-    ///     automation never emit. When nil, selections still apply.
+    ///     every message the engine emits to the MIDI output: the
+    ///     pronunciation NRPN of an explicit UI `selectPhoneme` send,
+    ///     and the preview-note exchange (the phoneme snapshot, the
+    ///     pitch bend, note-on/off) driven by the kernel's actual preview
+    ///     state transitions. The closure must be
+    ///     realtime-safe and returns whether the message was accepted for
+    ///     delivery — a false return means the transport refused it; the
+    ///     kernel tracks a refused note-off/cleanup as owed and re-attempts
+    ///     it at a later render's cycle start, so a refusal can never
+    ///     strand a note on the receiver. Incoming NRPN, host parameter
+    ///     automation and ordinary host notes never emit. When nil,
+    ///     selections and previews still apply — nothing is delivered and
+    ///     nothing is claimed as emitted.
     /// - Returns: `noErr`, or `kAudioUnitErr_Uninitialized` when
     ///   unallocated (available buffers zeroed), or
     ///   `kAudioUnitErr_TooManyFramesToProcess` for an oversized block.
@@ -95,7 +104,7 @@ extension ChimeraRenderEngine {
                        timestampSampleTime: AUEventSampleTime,
                        output: UnsafeMutablePointer<AudioBufferList>,
                        events: UnsafePointer<AURenderEvent>?,
-                       midiEmitter: ((MIDIChannelVoiceMessage, AUEventSampleTime) -> Void)? = nil) -> AUAudioUnitStatus {
+                       midiEmitter: ChimeraMIDIOutputEmitter? = nil) -> AUAudioUnitStatus {
         renderInternal(frameCount: frameCount,
                        timestampSampleTime: timestampSampleTime,
                        output: output,
@@ -120,7 +129,7 @@ extension ChimeraRenderEngine {
                        output: UnsafeMutablePointer<AudioBufferList>,
                        scheduledEvents: UnsafePointer<ChimeraAudioScheduledEvent>?,
                        scheduledEventCount: Int,
-                       midiEmitter: ((MIDIChannelVoiceMessage, AUEventSampleTime) -> Void)? = nil) -> AUAudioUnitStatus {
+                       midiEmitter: ChimeraMIDIOutputEmitter? = nil) -> AUAudioUnitStatus {
         renderInternal(frameCount: frameCount,
                        timestampSampleTime: timestampSampleTime,
                        output: output,
@@ -137,7 +146,7 @@ extension ChimeraRenderEngine {
                                 list: UnsafePointer<AURenderEvent>?,
                                 extra: UnsafePointer<ChimeraAudioScheduledEvent>?,
                                 extraCount: Int,
-                                midiEmitter: ((MIDIChannelVoiceMessage, AUEventSampleTime) -> Void)?) -> AUAudioUnitStatus {
+                                midiEmitter: ChimeraMIDIOutputEmitter?) -> AUAudioUnitStatus {
         guard frameCount > 0 else { return noErr }
         guard engine != nil, scratch != nil, outMono != nil else {
             zeroAvailableBuffers(output, frameCount: Int(frameCount))
@@ -145,6 +154,13 @@ extension ChimeraRenderEngine {
         }
         guard frameCount <= maximumFrames else { return kAudioUnitErr_TooManyFramesToProcess }
         let frames = Int(frameCount)
+
+        // The preview MIDI output's cycle-start settle: a cleanup owed
+        // from a previous cycle (its transport refused the note-off) is
+        // re-attempted FIRST — before any new command can emit a note-on
+        // — and an undelivered preview establishment follows. See
+        // `settlePreviewOutput(blockTimestamp:midiEmitter:)`.
+        settlePreviewOutput(blockTimestamp: timestampSampleTime, midiEmitter: midiEmitter)
 
         // Commands drained at the start of the block, FIFO, without
         // allocation; a producer holding the queue lock merely defers the
@@ -160,12 +176,14 @@ extension ChimeraRenderEngine {
 
         if isDirectRate {
             renderDirectBlock(frames, list: list, extra: extra, extraCount: extraCount,
-                               timestamp: timestampSampleTime, ringTail: ringTail)
+                               timestamp: timestampSampleTime, ringTail: ringTail,
+                               midiEmitter: midiEmitter)
             headFramesSincePublish &+= Int64(frames)
             writeOut(buffers, frameCount: frames, source: scratch!)
         } else {
             headFramesSincePublish &+= renderResampledBlock(frames, list: list, extra: extra, extraCount: extraCount,
-                                                            timestamp: timestampSampleTime, ringTail: ringTail)
+                                                            timestamp: timestampSampleTime, ringTail: ringTail,
+                                                            midiEmitter: midiEmitter)
             writeOut(buffers, frameCount: frames, source: outMono!)
         }
 
@@ -203,7 +221,7 @@ extension ChimeraRenderEngine {
     /// allocation. `try_pop` returning 0 means empty or a briefly held
     /// producer lock: stop and retry next block.
     private func drainCommands(blockTimestamp: AUEventSampleTime,
-                               midiEmitter: ((MIDIChannelVoiceMessage, AUEventSampleTime) -> Void)?) {
+                               midiEmitter: ChimeraMIDIOutputEmitter?) {
         var drained: UInt32 = 0
         var command = ChimeraBridgeCommand()
         while drained < Self.drainBound {
@@ -215,7 +233,7 @@ extension ChimeraRenderEngine {
 
     private func applyCommand(_ command: ChimeraBridgeCommand,
                               blockTimestamp: AUEventSampleTime,
-                              midiEmitter: ((MIDIChannelVoiceMessage, AUEventSampleTime) -> Void)?) {
+                              midiEmitter: ChimeraMIDIOutputEmitter?) {
         switch ChimeraAudioCommandKind(rawValue: command.kind) {
         case .parameter:
             // The producer already validated, clamped and mirrored the
@@ -240,14 +258,15 @@ extension ChimeraRenderEngine {
                           midiEmitter: midiEmitter, blockTimestamp: blockTimestamp, mirror: false)
         case .previewStart:
             if let phoneme = Pronunciation(rawValue: UInt8(truncatingIfNeeded: command.address)) {
-                applyPreviewStart(phoneme, hz: command.value)
+                applyPreviewStart(phoneme, hz: command.value,
+                                  blockTimestamp: blockTimestamp, midiEmitter: midiEmitter)
             }
         case .previewStop:
-            applyPreviewStop()
+            applyPreviewStop(blockTimestamp: blockTimestamp, midiEmitter: midiEmitter)
         case .manualPitch:
-            applyManualPitch(command.value)
+            applyManualPitch(command.value, blockTimestamp: blockTimestamp, midiEmitter: midiEmitter)
         case .reset:
-            applyResetCommand()
+            applyResetCommand(blockTimestamp: blockTimestamp, midiEmitter: midiEmitter)
         case nil:
             break // a kind from a future producer: ignored
         }
@@ -260,10 +279,15 @@ extension ChimeraRenderEngine {
     /// 3-byte MIDI message. Events apply at their own walk position; the
     /// AU convention that the newest event on a parameter owns it holds:
     /// an immediate change cancels any ramp active on the address, and a
-    /// new ramp replaces it.
-    private func applyRealtimeEvent(_ event: RealtimeEvent) {
+    /// new ramp replaces it. `time` is the event's absolute sample time
+    /// (the preview MIDI output's cleanup on a takeover or panic stamps
+    /// there); `midiEmitter` is the render call's output emitter.
+    private func applyRealtimeEvent(_ event: RealtimeEvent,
+                                    at time: AUEventSampleTime,
+                                    midiEmitter: ChimeraMIDIOutputEmitter?) {
         if event.isMIDI {
-            applyMIDIEvent(status: event.status, d1: event.data1, d2: event.data2)
+            applyMIDIEvent(status: event.status, d1: event.data1, d2: event.data2,
+                           at: time, midiEmitter: midiEmitter)
         } else if event.isRamp {
             registerRamp(address: event.address, explicitStart: event.startValue, endValue: event.value,
                          fromCurrent: event.rampFromCurrent, duration: event.durationInFrames,
@@ -383,12 +407,14 @@ extension ChimeraRenderEngine {
     /// the started bit; optimistic queue/schedule selections were already
     /// mirrored by their producer and apply silently. The explicit UI
     /// emit path is the only thing that ever echoes the pronunciation
-    /// NRPN, exactly once per command, carrying the phoneme's value in
-    /// the IPA dictionary (CC6 = 73, CC38 = the raw catalog index /
-    /// `ipaValue`, not the canonical `id`) — incoming NRPN and host
-    /// parameter automation never emit.
+    /// NRPN, exactly once per command: the six-message transaction
+    /// (selection, dictionary, value, RPN Null pair), carrying the
+    /// phoneme's value in the IPA dictionary (CC6 = 127, CC38 = the
+    /// shifted raw index / `ipaValue` = `rawValue + 1`, not the
+    /// canonical `id`) — incoming NRPN and host parameter automation
+    /// never emit.
     private func selectPhoneme(_ phoneme: Pronunciation, emit: Bool, channel: UInt8,
-                               midiEmitter: ((MIDIChannelVoiceMessage, AUEventSampleTime) -> Void)?,
+                               midiEmitter: ChimeraMIDIOutputEmitter?,
                                blockTimestamp: AUEventSampleTime,
                                mirror: Bool) {
         if phoneme != selected {
@@ -400,7 +426,7 @@ extension ChimeraRenderEngine {
         }
         if emit, let midiEmitter {
             PronunciationNRPN.forEachMessage(for: phoneme, channel: channel) {
-                midiEmitter($0, blockTimestamp)
+                _ = midiEmitter($0, blockTimestamp)
             }
         }
     }
@@ -426,7 +452,9 @@ extension ChimeraRenderEngine {
 
     // MARK: - MIDI events
 
-    private func applyMIDIEvent(status: UInt8, d1: UInt8, d2: UInt8) {
+    private func applyMIDIEvent(status: UInt8, d1: UInt8, d2: UInt8,
+                                at time: AUEventSampleTime,
+                                midiEmitter: ChimeraMIDIOutputEmitter?) {
         let channel = status & 0x0F
         let kind = status & 0xF0
         if kind == 0xB0 {
@@ -441,11 +469,12 @@ extension ChimeraRenderEngine {
         }
         switch kind {
         case 0x90 where d2 > 0:
-            noteOn(channel: channel, note: d1, velocity: d2)
+            noteOn(channel: channel, note: d1, velocity: d2, at: time, midiEmitter: midiEmitter)
         case 0x80, 0x90: // note-off, and note-on with velocity 0
             noteOff(channel: channel, note: d1)
         case 0xB0:
-            controlChange(channel: channel, controller: d1, value: d2)
+            controlChange(channel: channel, controller: d1, value: d2,
+                          at: time, midiEmitter: midiEmitter)
         case 0xE0:
             pitchBend(channel: channel, lsb: d1, msb: d2)
         default:
@@ -456,12 +485,21 @@ extension ChimeraRenderEngine {
     // MARK: notes
 
     /// Note-on: host notes take precedence over the preview (the audible
-    /// preview voice is stopped by the retrigger), the identity enters at
-    /// the top of the stack (same key retriggers), and the voice sounds
-    /// the current selection at the note's bent pitch with the velocity's
-    /// linear amplitude.
-    private func noteOn(channel: UInt8, note: UInt8, velocity: UInt8) {
-        voice.previewActive = false
+    /// preview voice is stopped by the retrigger, and the preview's
+    /// emitted MIDI note — if any — is cleaned up exactly once at the
+    /// takeover's sample time), the identity enters at the top of the
+    /// stack (same key retriggers), and the voice sounds the current
+    /// selection at the note's bent pitch with the velocity's linear
+    /// amplitude.
+    private func noteOn(channel: UInt8, note: UInt8, velocity: UInt8,
+                        at time: AUEventSampleTime,
+                        midiEmitter: ChimeraMIDIOutputEmitter?) {
+        if voice.previewActive {
+            // MIDI takeover cancels the preview: the emitted note —
+            // if one was delivered — must not strand on the receiver.
+            cancelPreviewOutput(at: time, midiEmitter: midiEmitter)
+            voice.previewActive = false
+        }
         voice.noteOn(channel: channel, note: note, velocity: velocity)
         let identity = VoiceState.identity(channel: channel, note: note)
         voice.audibleIdentity = identity
@@ -538,7 +576,9 @@ extension ChimeraRenderEngine {
         _ = chimera_set_pitch(engine, clampedPitch(hz))
     }
 
-    private func controlChange(channel: UInt8, controller: UInt8, value: UInt8) {
+    private func controlChange(channel: UInt8, controller: UInt8, value: UInt8,
+                               at time: AUEventSampleTime,
+                               midiEmitter: ChimeraMIDIOutputEmitter?) {
         switch controller {
         case 64: // sustain pedal
             let down = value >= 64
@@ -551,7 +591,7 @@ extension ChimeraRenderEngine {
                 reconcileAudibleVoice()
             }
         case 120: // all-sound-off (any channel): full clear and reset
-            panic()
+            panic(at: time, midiEmitter: midiEmitter)
         case 121: // reset all controllers: bend to center, pedal up
             voice.resetControllers(channel: channel)
             voice.releaseSustained(channel: channel)
@@ -581,8 +621,13 @@ extension ChimeraRenderEngine {
 
     /// CC120 and the non-finite watchdog: every note and the preview go,
     /// the engine resets (parameters, pitch and the mix are kept), the
-    /// amplitude returns to unity.
-    private func panic() {
+    /// amplitude returns to unity, and the preview's emitted MIDI note —
+    /// if any — is cleaned up exactly once at the cancellation's sample
+    /// time (a refused cleanup stays owed and is re-attempted at the next
+    /// cycle start).
+    private func panic(at time: AUEventSampleTime,
+                       midiEmitter: ChimeraMIDIOutputEmitter?) {
+        cancelPreviewOutput(at: time, midiEmitter: midiEmitter)
         voice.clearAllNotes()
         voice.previewActive = false
         voice.audibleIdentity = nil
@@ -596,7 +641,18 @@ extension ChimeraRenderEngine {
     /// audible host voice yields temporarily, the note stack is retained.
     /// The preview's own phoneme becomes the sounding phoneme, so a body
     /// change during the preview preserves it, not the current selection.
-    private func applyPreviewStart(_ phoneme: Pronunciation, hz: Float) {
+    ///
+    /// MIDI output: every accepted start presents the preview on the
+    /// output at the command's sample offset — a previously emitted note
+    /// (a repeated start while one sounds) is cleaned up exactly once
+    /// first, then the full sequence (the phoneme NRPN snapshot, the
+    /// bend and the note-on, all at that time) plays. A frequency
+    /// without a note+bend representation withholds the output (the
+    /// boundary is reported through `previewMIDIUnrepresentableCount`);
+    /// the local audio always sounds.
+    private func applyPreviewStart(_ phoneme: Pronunciation, hz: Float,
+                                   blockTimestamp: AUEventSampleTime,
+                                   midiEmitter: ChimeraMIDIOutputEmitter?) {
         guard hz.isFinite, hz > 0 else { return } // enqueue validated; the guard stays for direct queue users
         voice.previewActive = true
         voice.audibleIdentity = nil
@@ -604,13 +660,42 @@ extension ChimeraRenderEngine {
         _ = chimera_set_pitch(engine, clampedPitch(Double(hz)))
         _ = chimera_start(engine, symbols[Int(phoneme.rawValue)])
         voice.soundingPhoneme = phoneme
+        // The output represents the engine's accepted (clamped) pitch.
+        previewOutputHz = Double(clampedPitch(Double(hz)))
+        // The output's initial snapshot presents THIS phoneme (the
+        // preview's own), regardless of the current selection.
+        previewOutputPhoneme = phoneme
+        if let note = previewEmittedNote {
+            // A repeated start replaces the emitted note: one note-off +
+            // center bend, exactly once, before the new note-on.
+            emitPreviewCleanup(note: note, at: blockTimestamp, via: midiEmitter)
+        }
+        if previewCleanupDebt {
+            // The old note's cleanup was refused: no new note-on until
+            // the cycle start settles it (the receiver must never hold
+            // two preview notes). The start's full transaction retries
+            // then.
+            previewOutputRetry = .establish
+        } else {
+            establishPreviewOutput(at: blockTimestamp, via: midiEmitter, setup: true)
+        }
     }
 
     /// Preview release: resume the most recent held/sustained host note
-    /// when one exists, else stop the voice.
-    private func applyPreviewStop() {
+    /// when one exists, else stop the voice. A stale release after a
+    /// takeover (or any other cancellation that already ended the
+    /// preview) is a pure no-op — in particular it emits nothing.
+    private func applyPreviewStop(blockTimestamp: AUEventSampleTime,
+                                  midiEmitter: ChimeraMIDIOutputEmitter?) {
         guard voice.previewActive else { return }
         voice.previewActive = false
+        previewOutputHz = nil
+        previewOutputPhoneme = nil
+        previewOutputRetry = .none
+        if let note = previewEmittedNote {
+            // The normal release: note-off once, then center bend.
+            emitPreviewCleanup(note: note, at: blockTimestamp, via: midiEmitter)
+        }
         if let top = voice.topIdentity() {
             voice.audibleIdentity = top
             startVoiceNote(top)
@@ -627,24 +712,241 @@ extension ChimeraRenderEngine {
     /// pitch mirror is touched — the note owns the actual pitch; while
     /// silent the engine is left alone too, and the producer's optimistic
     /// mirror write (made only while silent) keeps displaying the target.
-    private func applyManualPitch(_ hz: Float) {
+    ///
+    /// MIDI output: a live change during an active preview updates the
+    /// emitted pitch — the same nearest note re-bends in place; a changed
+    /// note releases the old one (note-off + center bend, exactly once)
+    /// and starts the new one with its bend; entering the representable
+    /// range starts the output, leaving it cleans up. Never a wrong
+    /// pitch: an unrepresentable frequency withholds output instead.
+    private func applyManualPitch(_ hz: Float,
+                                  blockTimestamp: AUEventSampleTime,
+                                  midiEmitter: ChimeraMIDIOutputEmitter?) {
         guard hz.isFinite, hz > 0 else { return }
         manualPitch = clampedPitch(Double(hz))
-        if voice.previewActive {
-            _ = chimera_set_pitch(engine, manualPitch)
+        guard voice.previewActive else { return }
+        _ = chimera_set_pitch(engine, manualPitch)
+        let acceptedHz = Double(manualPitch)
+        guard previewOutputHz != acceptedHz else { return }
+        previewOutputHz = acceptedHz
+        if previewCleanupDebt {
+            // An owed cleanup precedes any new note-on; once the cycle
+            // start settles it, the retune's bend + note-on retry (the
+            // snapshot is already on the receiver from the original
+            // start).
+            previewOutputRetry = .retune
+            return
+        }
+        if let note = previewEmittedNote {
+            guard let (newNote, newBend) = PreviewNoteMIDI.noteAndBend(forHz: acceptedHz) else {
+                // The preview left the representable range: end the
+                // output note; local audio continues. The boundary is
+                // reported like any other withheld pitch.
+                previewUnrepresentableCount += 1
+                emitPreviewCleanup(note: note, at: blockTimestamp, via: midiEmitter)
+                previewOutputRetry = .none
+                return
+            }
+            if newNote == note {
+                // Same note: the bend alone updates the recorded pitch.
+                if emit(PreviewNoteMIDI.bendMessage(channel: PreviewNoteMIDI.channel, bend: newBend),
+                        at: blockTimestamp, via: midiEmitter) {
+                    previewOutputRetry = .none
+                } else {
+                    previewOutputRetry = .bendOnly // refreshed at the next cycle start
+                }
+            } else {
+                // Nearest note changed: release the old note, then bend
+                // and note-on for the new one (the snapshot is already
+                // established on the receiver).
+                emitPreviewCleanup(note: note, at: blockTimestamp, via: midiEmitter)
+                if previewCleanupDebt {
+                    previewOutputRetry = .retune
+                } else {
+                    establishPreviewOutput(at: blockTimestamp, via: midiEmitter, setup: false)
+                }
+            }
+        } else {
+            // Nothing emitted yet (withheld at the boundary, or a refused
+            // establishment): start the output if the pitch now has a
+            // representation. The full transaction — the receiver may
+            // never have received a snapshot.
+            establishPreviewOutput(at: blockTimestamp, via: midiEmitter, setup: true)
         }
     }
 
     /// The reset command: clears every note, the preview, all bends and
     /// pedals, and resets the engine. Parameters, the selection, gain and
-    /// the manual pitch survive (`chimera_reset` keeps them).
-    private func applyResetCommand() {
+    /// the manual pitch survive (`chimera_reset` keeps them). The
+    /// preview's emitted MIDI note — if any — is cleaned up exactly once.
+    private func applyResetCommand(blockTimestamp: AUEventSampleTime,
+                                   midiEmitter: ChimeraMIDIOutputEmitter?) {
+        cancelPreviewOutput(at: blockTimestamp, midiEmitter: midiEmitter)
         voice.clearAllNotes()
         voice.previewActive = false
         voice.audibleIdentity = nil
         voice.resetAllControllers()
         amplitude = 1
         chimera_reset(engine)
+    }
+
+    // MARK: - preview MIDI output
+
+    /// Emits one channel-voice message at `time` through the render
+    /// call's emitter; false means the transport refused it (counted).
+    /// Internal: the teardown seam's `finalizePreviewMIDIOutput` shares
+    /// it; render-thread use only (or under the AU lifecycle's
+    /// no-concurrent-render contract).
+    func emit(_ message: MIDIChannelVoiceMessage, at time: AUEventSampleTime,
+              via midiEmitter: ChimeraMIDIOutputEmitter?) -> Bool {
+        guard let midiEmitter else { return false }
+        if midiEmitter(message, time) { return true }
+        previewMIDIRefusals += 1
+        return false
+    }
+
+    /// The cleanup pair for one emitted preview note — the note-off
+    /// first, then the center bend — delivered exactly once per emitted
+    /// note. Full delivery clears the owed-note slot; a refusal marks the
+    /// cleanup debt so the next cycle start re-attempts the pair before
+    /// anything else may emit a note-on (re-delivering the note-off is
+    /// harmless — the receiver no longer holds the note — and the
+    /// re-delivered center bend is idempotent).
+    /// Returns true when the pair was fully delivered now.
+    /// Internal: the teardown seam's `finalizePreviewMIDIOutput` shares
+    /// it; render-thread use only (or under the AU lifecycle's
+    /// no-concurrent-render contract).
+    @discardableResult
+    func emitPreviewCleanup(note: UInt8, at time: AUEventSampleTime,
+                            via midiEmitter: ChimeraMIDIOutputEmitter?) -> Bool {
+        let off = emit(PreviewNoteMIDI.noteOffMessage(channel: PreviewNoteMIDI.channel, note: note),
+                       at: time, via: midiEmitter)
+        let bend = emit(PreviewNoteMIDI.bendMessage(channel: PreviewNoteMIDI.channel,
+                                                    bend: PreviewNoteMIDI.centerBend),
+                        at: time, via: midiEmitter)
+        if off && bend {
+            previewEmittedNote = nil
+            previewCleanupDebt = false
+            return true
+        }
+        previewCleanupDebt = true
+        return false
+    }
+
+    /// Establishes the active preview's output at `time`: with `setup`,
+    /// the six-message pronunciation NRPN snapshot of the previewed
+    /// phoneme first — so a recording starts with the phoneme even when
+    /// it was selected before the receiver began recording (re-delivering
+    /// the same snapshot on a retry is idempotent for the decoder) —
+    /// then the pitch bend and the note-on, all at the establish time. In
+    /// that order, stopping at the first refused message (the note-on is
+    /// only ever sent after everything before it was delivered). Without
+    /// `setup` (a retune continuation) only the bend + note-on are
+    /// emitted, at the retune's own time: the snapshot is already on the
+    /// receiver from the original start. The owed-note slot is set only
+    /// when the note-on was delivered, so the receiver's state is never
+    /// invented. A frequency without a representation withholds the
+    /// whole transaction (and reports the boundary); a refusal marks the
+    /// matching retry shape for the next cycle start. Requires the
+    /// cleanup debt to be settled first — the receiver must never hold
+    /// two preview notes.
+    private func establishPreviewOutput(at time: AUEventSampleTime,
+                                        via midiEmitter: ChimeraMIDIOutputEmitter?,
+                                        setup: Bool) {
+        previewOutputRetry = .none
+        guard voice.previewActive, let hz = previewOutputHz,
+              previewEmittedNote == nil, !previewCleanupDebt else { return }
+        guard let (note, bend) = PreviewNoteMIDI.noteAndBend(forHz: hz) else {
+            previewUnrepresentableCount += 1
+            return
+        }
+        var delivered = true
+        if setup {
+            // The initial phoneme snapshot: the preview's own phoneme,
+            // ahead of the note — a receiver that starts recording later
+            // still captures which phoneme this note sounds as.
+            if let phoneme = previewOutputPhoneme {
+                PronunciationNRPN.forEachMessage(for: phoneme,
+                                                 channel: PreviewNoteMIDI.channel) {
+                    delivered = delivered && self.emit($0, at: time, via: midiEmitter)
+                }
+            }
+        }
+        delivered = delivered && emit(PreviewNoteMIDI.bendMessage(channel: PreviewNoteMIDI.channel, bend: bend),
+                                      at: time, via: midiEmitter)
+        delivered = delivered && emit(PreviewNoteMIDI.noteOnMessage(channel: PreviewNoteMIDI.channel, note: note),
+                                      at: time, via: midiEmitter)
+        if delivered {
+            previewEmittedNote = note
+        } else {
+            previewOutputRetry = setup ? .establish : .retune
+        }
+    }
+
+    /// Cancels the preview's MIDI output for every non-normal ending
+    /// (host note-on takeover, CC120 panic, the reset command, the
+    /// non-finite watchdog): the emitted note — if any — is cleaned up
+    /// exactly once at the cancellation's sample time, and the output
+    /// state clears with the preview. A refused cleanup stays owed
+    /// (`previewCleanupDebt`) and is re-attempted at the next cycle
+    /// start, so a cancellation can never strand a note.
+    private func cancelPreviewOutput(at time: AUEventSampleTime,
+                                     midiEmitter: ChimeraMIDIOutputEmitter?) {
+        if let note = previewEmittedNote {
+            emitPreviewCleanup(note: note, at: time, via: midiEmitter)
+        }
+        previewOutputHz = nil
+        previewOutputPhoneme = nil
+        previewOutputRetry = .none
+    }
+
+    /// The cycle-start settle, run before the command drain of every
+    /// render: a cleanup owed from a previous cycle is re-attempted
+    /// first (nothing else may emit a note-on while the receiver still
+    /// holds that note), then an undelivered preview transaction is
+    /// re-attempted at the block timestamp in the shape it was refused
+    /// in. With no owed state this is a no-op.
+    private func settlePreviewOutput(blockTimestamp: AUEventSampleTime,
+                                     midiEmitter: ChimeraMIDIOutputEmitter?) {
+        if previewCleanupDebt {
+            if let note = previewEmittedNote {
+                if !emitPreviewCleanup(note: note, at: blockTimestamp, via: midiEmitter) {
+                    return // still owed: try again next cycle
+                }
+            } else {
+                previewCleanupDebt = false // defensive: debt without a note cannot hold
+            }
+        }
+        switch previewOutputRetry {
+        case .none:
+            return
+        case .establish, .retune:
+            guard voice.previewActive else {
+                previewOutputRetry = .none // stale: the preview ended meanwhile
+                return
+            }
+            guard previewEmittedNote == nil else {
+                previewOutputRetry = .none // defensive: never a second note-on
+                return
+            }
+            establishPreviewOutput(at: blockTimestamp, via: midiEmitter,
+                                   setup: previewOutputRetry == .establish)
+        case .bendOnly:
+            guard voice.previewActive, let note = previewEmittedNote,
+                  let hz = previewOutputHz,
+                  let (newNote, bend) = PreviewNoteMIDI.noteAndBend(forHz: hz),
+                  newNote == note else {
+                // The target no longer matches the held note (or the
+                // preview ended): the next explicit transition
+                // recomputes; never a second note-on here.
+                previewOutputRetry = .none
+                return
+            }
+            if emit(PreviewNoteMIDI.bendMessage(channel: PreviewNoteMIDI.channel, bend: bend),
+                    at: blockTimestamp, via: midiEmitter) {
+                previewOutputRetry = .none
+            }
+        }
     }
 
     // MARK: - ramp automation
@@ -878,7 +1180,8 @@ extension ChimeraRenderEngine {
                                    extra: UnsafePointer<ChimeraAudioScheduledEvent>?,
                                    extraCount: Int,
                                    timestamp: AUEventSampleTime,
-                                   ringTail: Int) {
+                                   ringTail: Int,
+                                   midiEmitter: ChimeraMIDIOutputEmitter?) {
         var feed = makeFeed(frameCount: frameCount, list: list, extra: extra, extraCount: extraCount,
                             timestamp: timestamp, ringTail: ringTail)
         var cursor = 0
@@ -892,7 +1195,9 @@ extension ChimeraRenderEngine {
             // The segment up to the boundary renders with the values that
             // held before it; an active gain ramp scales it per sample.
             if boundary > cursor {
-                renderEngineSegment(blockOffset: cursor, count: boundary - cursor)
+                renderEngineSegment(blockOffset: cursor, count: boundary - cursor,
+                                    cleanupTime: timestamp + AUEventSampleTime(boundary),
+                                    midiEmitter: midiEmitter)
                 applyOutputGainInRange(cursor..<boundary)
                 cursor = boundary
             }
@@ -912,7 +1217,8 @@ extension ChimeraRenderEngine {
                 case .event(.none):
                     continue // an ignored payload (SysEx, short MIDI, ...): source consumed only
                 case .event(.some(let event)):
-                    applyRealtimeEvent(event)
+                    applyRealtimeEvent(event, at: timestamp + AUEventSampleTime(boundary),
+                                       midiEmitter: midiEmitter)
                 }
             }
             if cursor >= frameCount, feed.peek() == nil {
@@ -942,7 +1248,8 @@ extension ChimeraRenderEngine {
                                       extra: UnsafePointer<ChimeraAudioScheduledEvent>?,
                                       extraCount: Int,
                                       timestamp: AUEventSampleTime,
-                                      ringTail: Int) -> Int64 {
+                                      ringTail: Int,
+                                      midiEmitter: ChimeraMIDIOutputEmitter?) -> Int64 {
         let ratio = Self.engineSampleRate / sampleRate
         let p0 = resamplePairIndex
         let phase0 = resamplePhase
@@ -973,7 +1280,9 @@ extension ChimeraRenderEngine {
                 let rNeed = Int(qLast.rounded(.down)) + 2
                 var segEnd = max(nCur, Int64(rBoundary), Int64(rNeed))
                 if segEnd > endN { segEnd = endN }
-                renderEngineSegment(blockOffset: Int(nCur - nBase), count: Int(segEnd - nCur))
+                renderEngineSegment(blockOffset: Int(nCur - nBase), count: Int(segEnd - nCur),
+                                    cleanupTime: timestamp + AUEventSampleTime(boundary),
+                                    midiEmitter: midiEmitter)
                 nCur = segEnd
                 resampleRange(k..<boundary, p0: p0, phase0: phase0, ratio: ratio,
                               nBase: Int(nBase), freshEnd: Int(nCur))
@@ -995,7 +1304,8 @@ extension ChimeraRenderEngine {
                 case .event(.none):
                     continue // an ignored payload: source consumed only
                 case .event(.some(let event)):
-                    applyRealtimeEvent(event)
+                    applyRealtimeEvent(event, at: timestamp + AUEventSampleTime(boundary),
+                                       midiEmitter: midiEmitter)
                 }
             }
             if k >= frameCount, feed.peek() == nil {
@@ -1006,7 +1316,9 @@ extension ChimeraRenderEngine {
                 // block-end ramp and event changes applied (the outputs
                 // themselves never read this far).
                 if endN > nCur {
-                    renderEngineSegment(blockOffset: Int(nCur - nBase), count: Int(endN - nCur))
+                    renderEngineSegment(blockOffset: Int(nCur - nBase), count: Int(endN - nCur),
+                                        cleanupTime: timestamp + AUEventSampleTime(frameCount),
+                                        midiEmitter: midiEmitter)
                     nCur = endN
                 }
 
@@ -1078,17 +1390,36 @@ extension ChimeraRenderEngine {
 
     /// Renders `count` engine frames into the scratch at `blockOffset`.
     /// A non-finite engine result keeps the engine's zeroed segment,
-    /// resets the instance immediately, clears the active note/preview
-    /// state, and lets the block continue from silence.
-    private func renderEngineSegment(blockOffset: Int, count: Int) {
+    /// recovers (`recoverFromNonFiniteSegment(at:midiEmitter:)` — the
+    /// preview's emitted MIDI note, if any, is cleaned up exactly once at
+    /// `cleanupTime`), clears the active note/preview state, and lets the
+    /// block continue from silence.
+    private func renderEngineSegment(blockOffset: Int, count: Int,
+                                     cleanupTime: AUEventSampleTime,
+                                     midiEmitter: ChimeraMIDIOutputEmitter?) {
         guard count > 0, let engine, let scratch else { return }
         if chimera_render(engine, scratch + blockOffset, UInt32(count)) == CHIMERA_ERR_NONFINITE {
-            chimera_reset(engine)
-            voice.clearAllNotes()
-            voice.previewActive = false
-            voice.audibleIdentity = nil
-            amplitude = 1
+            recoverFromNonFiniteSegment(at: cleanupTime, midiEmitter: midiEmitter)
         }
+    }
+
+    /// The non-finite watchdog's recovery: the engine is reset (kept
+    /// zeroes — the stream breaks), every note and the preview clear, the
+    /// amplitude returns to unity, and the preview's emitted MIDI note —
+    /// if any — is cleaned up exactly once at the segment's sample time so
+    /// the receiver never holds a note the local audio dropped. A refused
+    /// cleanup stays owed and is re-attempted at the next cycle start.
+    /// Internal (not private) so the watchdog recovery is testable; call
+    /// only on the render thread (or under the AU lifecycle's
+    /// no-concurrent-render contract).
+    func recoverFromNonFiniteSegment(at time: AUEventSampleTime,
+                                     midiEmitter: ChimeraMIDIOutputEmitter?) {
+        if let engine { chimera_reset(engine) }
+        cancelPreviewOutput(at: time, midiEmitter: midiEmitter)
+        voice.clearAllNotes()
+        voice.previewActive = false
+        voice.audibleIdentity = nil
+        amplitude = 1
     }
 
     // MARK: - output writing

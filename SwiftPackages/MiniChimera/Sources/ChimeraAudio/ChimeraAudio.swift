@@ -148,9 +148,10 @@ public enum ChimeraAudioCommandKind: UInt32, Sendable {
     /// pronunciation NRPN (the UI's explicit send), bits `8...15` = the MIDI
     /// channel `0...15` to emit on. A no-op when the selection is
     /// unchanged; the emission happens once, at the current block
-    /// timestamp, and carries the phoneme's value in the IPA dictionary
-    /// (CC6 = 73, CC38 = the raw catalog index / `ipaValue`, not the
-    /// canonical `id`). A changed selection
+    /// timestamp, as the six-message pronunciation NRPN transaction,
+    /// which carries the phoneme's value in the IPA dictionary (CC6 =
+    /// 127, CC38 = the shifted raw index / `ipaValue` = `rawValue + 1`,
+    /// not the canonical `id`). A changed selection
     /// while a voice sounds transitions the sounding phoneme in place
     /// (`chimera_transition` at the event's sample offset: pitch,
     /// amplitude, note identity, preview state and the audio's continuity
@@ -159,11 +160,22 @@ public enum ChimeraAudioCommandKind: UInt32, Sendable {
 
     /// `address` = raw `Pronunciation` index, `value` = preview pitch in Hz.
     /// Temporarily cancels the audible host voice (the note stack is kept)
-    /// and sounds the given phoneme at the given pitch.
+    /// and sounds the given phoneme at the given pitch. The render kernel
+    /// also presents the accepted (clamped) pitch on the MIDI output at
+    /// the command's sample offset: the previewed phoneme's NRPN
+    /// snapshot, the 14-bit bend for the exact microtonal pitch, then
+    /// the note-on (velocity 127, channel 1) — a previously emitted
+    /// preview note is released exactly once first, and a frequency
+    /// without a note+bend representation withholds the output rather
+    /// than recording a wrong pitch (see
+    /// `ChimeraRenderEngine.previewMIDIEmittedNote`).
     case previewStart = 3
 
     /// Releases the preview, then resumes the most recent held/sustained
-    /// host note if any, else stops the voice.
+    /// host note if any, else stops the voice. The preview's emitted MIDI
+    /// note — if any — is released exactly once (note-off, then center
+    /// bend) at the command's sample offset; a stale release after a
+    /// takeover emits nothing.
     case previewStop = 4
 
     /// `value` = manual preview pitch in Hz. Affects previews only; MIDI
@@ -177,6 +189,7 @@ public enum ChimeraAudioCommandKind: UInt32, Sendable {
 
     /// Unit reset: clears every note, the preview, pitch bends and sustain
     /// pedals, and calls `chimera_reset` (parameters, selection, gain and
-    /// the manual pitch are kept, as `chimera_reset` keeps them).
+    /// the manual pitch are kept, as `chimera_reset` keeps them). The
+    /// preview's emitted MIDI note — if any — is cleaned up exactly once.
     case reset = 6
 }

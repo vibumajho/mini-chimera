@@ -83,6 +83,16 @@ private final class CommandStampBox {
 /// into a preallocated scratch at most once per 1470 rendered engine
 /// frames (30 Hz at 44100) and publishes; the UI reads it from any
 /// thread with `copyHead(into:)`, which never calls the engine.
+/// The render call's MIDI-output emitter, called synchronously on the
+/// realtime thread for each message the engine emits with its absolute
+/// sample time (the block timestamp plus the emitting transition's offset).
+/// Returns `true` when the message was accepted for delivery; `false`
+/// when the transport refused it. Must be realtime-safe (no allocation,
+/// no blocking lock). A nil emitter means no output path: nothing is
+/// delivered and nothing is claimed as emitted.
+public typealias ChimeraMIDIOutputEmitter =
+    (MIDIChannelVoiceMessage, AUEventSampleTime) -> Bool
+
 public final class ChimeraRenderEngine: @unchecked Sendable {
     // MARK: constants
 
@@ -175,9 +185,74 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     /// mirror publishes the actual current pitch of the sounding voice
     /// (see `publishCurrentPitch(sounding:)`), and this target only
     /// reaches the engine while a preview sounds
-    /// (`applyManualPitch(_:)`).
+    /// (`applyManualPitch(_:blockTimestamp:midiEmitter:)`).
     var manualPitch: Float = ChimeraRenderEngine.defaultManualPitch
     var amplitude: Float = 1
+
+    // MARK: preview MIDI output state (render thread)
+
+    /// The accepted (engine-clamped) pitch in Hz the ACTIVE preview wants
+    /// to present on the MIDI output — the last accepted preview start, or
+    /// the last live manual-pitch change while the preview sounds. Nil
+    /// whenever no preview is active. Render thread only.
+    var previewOutputHz: Double?
+
+    /// The MIDI note the receiver currently holds for the preview (its
+    /// note-on was delivered). Non-nil means exactly one note-off +
+    /// center-bend pair is owed, exactly once, before any new note-on.
+    /// Render thread only.
+    var previewEmittedNote: UInt8?
+
+    /// The phoneme the ACTIVE preview started with — the subject of the
+    /// initial pronunciation snapshot on the MIDI output. Set at every
+    /// accepted preview start, cleared with the preview (stop, takeover,
+    /// panic, reset, teardown, resource deallocation). Render thread only.
+    var previewOutputPhoneme: Pronunciation?
+
+    /// True when the last cleanup attempt (note-off + center bend) was
+    /// not fully delivered: the receiver still holds `previewEmittedNote`
+    /// and the cycle start must re-attempt the cleanup before anything
+    /// else may emit a note-on. Render thread only.
+    var previewCleanupDebt = false
+
+    /// True when a preview output transaction (establish, or a bend
+    /// refresh for the held note) was refused by the transport and the
+    /// cycle start must re-attempt it, with the shape it must take.
+    enum PreviewOutputRetry: Equatable {
+        /// Nothing pending.
+        case none
+        /// The full preview-start transaction: the preview phoneme's
+        /// six-message NRPN snapshot, then the bend and note-on,
+        /// re-attempted in that exact shape at the retry's sample time
+        /// (the wire behavior mandates the snapshot on every accepted
+        /// start).
+        case establish
+        /// The continuation of a live retune whose note-on was refused
+        /// after its cleanup: bend, note-on (the setup is already on the
+        /// receiver — it is emitted on starts, not retunes).
+        case retune
+        /// A same-note bend refresh that was refused.
+        case bendOnly
+    }
+
+    /// The pending re-attempt, if any. Render thread only.
+    var previewOutputRetry: PreviewOutputRetry = .none
+
+    /// Cumulative count of preview outputs withheld at the representable
+    /// boundary: accepted preview starts or live pitch changes whose
+    /// frequency has no standards-correct note+bend representation — the
+    /// output is withheld (or the emitted note cleaned up) rather than
+    /// recording a wrong pitch; local audio always continues.
+    /// Monotonic, like `droppedCommandCount`.
+    var previewUnrepresentableCount = 0
+
+    /// Backing storage of the public `previewMIDIRefusedCount` observer
+    /// (a stored property cannot share the computed property's name).
+    /// Cumulative count of messages the transport refused, since `init`.
+    /// A refusal of a note-off/cleanup is never final — the owed note is
+    /// re-attempted at later cycle starts — but the counter reports the
+    /// transport pressure.
+    var previewMIDIRefusals = 0
 
     /// Streaming resampler state. The retained pair (`resamplePrev`,
     /// `resampleCur`) holds the engine samples at absolute indices
@@ -363,7 +438,11 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
         let rowCount = Pronunciation.allCases.count
         guard chimera_phoneme_count() == UInt32(rowCount),
               PronunciationDictionary.allCases.count == 2,
-              PronunciationDictionary.ipa.rawValue == UInt8(CHIMERA_NRPN_DICTIONARY_IPA),
+              // The wire dictionary IDs are the protocol's own: IPA 127
+              // (CC38 = the shifted raw index 1...99) and ARPABET 76 —
+              // the latter also the engine's exported
+              // CHIMERA_NRPN_DICTIONARY_ARPABET constant.
+              PronunciationDictionary.ipa.rawValue == 127,
               PronunciationDictionary.arpabet.rawValue == UInt8(CHIMERA_NRPN_DICTIONARY_ARPABET)
         else {
             releaseResourcesInternal()
@@ -431,9 +510,14 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
             if let arpabetValue = phoneme.arpabetValue {
                 _ = Pronunciation(arpabetValue: arpabetValue)
             }
-            // The IPA dictionary's value is the raw index: prewarm the
-            // mapping the emission and the decoder both use.
-            _ = Pronunciation(rawValue: phoneme.ipaValue)
+            // The IPA dictionary's value is the raw index shifted one
+            // octet upward: prewarm and validate the shifted mapping the
+            // emission and the decoder both use (CC38 = 0 is unused and
+            // resolves to nothing).
+            guard PronunciationDictionary.ipa.phoneme(for: phoneme.ipaValue) == phoneme else {
+                releaseResourcesInternal()
+                return false
+            }
         }
 
         self.sampleRate = sampleRate
@@ -519,6 +603,15 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
 
         voice = VoiceState()
         amplitude = 1
+        // The preview MIDI output state dies with the realtime resources:
+        // the AU lifecycle delivers any owed cleanup through
+        // `finalizePreviewMIDIOutput(midiEmitter:)` BEFORE this runs (the
+        // same no-concurrent-render contract), so nothing is left owed here.
+        previewOutputHz = nil
+        previewEmittedNote = nil
+        previewOutputPhoneme = nil
+        previewCleanupDebt = false
+        previewOutputRetry = .none
         rampRecords = Array(repeating: ActiveRamp(), count: Self.rampRecordCount)
         resamplePairIndex = 0
         resamplePhase = 0
@@ -620,13 +713,13 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     /// continuity are preserved; the voice then sounds the new phoneme,
     /// which a subsequent body morph retargets); while silent the change
     /// only arms the next voice start. With `emitMIDI`, the six-message
-    /// pronunciation NRPN is emitted exactly once through the render
-    /// call's MIDI emitter at the current block timestamp, carrying the
-    /// phoneme's value in the IPA dictionary (CC6 = 73, CC38 = the
-    /// raw catalog index / `ipaValue`, not the canonical `id`); without
-    /// it the selection only
-    /// changes silently (incoming NRPN and host parameter automation
-    /// never emit).
+    /// pronunciation NRPN transaction is emitted exactly once through the
+    /// render call's MIDI emitter at the current block timestamp,
+    /// carrying the phoneme's value in the IPA dictionary (CC6 = 127,
+    /// CC38 = the shifted raw index / `ipaValue` = `rawValue + 1`, not
+    /// the canonical `id`); without it the selection only changes
+    /// silently (incoming NRPN and host parameter automation never
+    /// emit).
     @discardableResult
     public func enqueueSelectedPhoneme(_ phoneme: Pronunciation,
                                        emitMIDI: Bool = false,
@@ -640,7 +733,9 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     /// Starts a preview of one phoneme at a manual pitch in Hz: it
     /// temporarily cancels the audible host voice while keeping the note
     /// stack, and stops on `enqueuePreviewStop()` or the next host
-    /// note-on.
+    /// note-on. The render kernel also presents the accepted (clamped)
+    /// pitch on the MIDI output (snapshot, bend, note-on at the
+    /// command's sample offset; see `ChimeraAudioCommandKind.previewStart`).
     @discardableResult
     public func enqueuePreviewStart(_ phoneme: Pronunciation, hz: Float) -> Bool {
         guard hz.isFinite, hz > 0, hz <= Self.pitchMaximum else { return false }
@@ -648,7 +743,9 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     }
 
     /// Releases the preview, then resumes the most recent held/sustained
-    /// host note if any, else stops the voice.
+    /// host note if any, else stops the voice. The preview's emitted MIDI
+    /// note — if any — is released exactly once at the command's sample
+    /// offset; a stale release after a takeover emits nothing.
     @discardableResult
     public func enqueuePreviewStop() -> Bool {
         enqueue(.previewStop)
@@ -723,6 +820,56 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     /// Total commands refused because the queue was full, since `init`.
     public var droppedCommandCount: UInt32 {
         chimera_bridge_queue_dropped(queue)
+    }
+
+    // MARK: - preview MIDI output observability (readable from any thread)
+
+    /// The MIDI note currently delivered to the MIDI-output receiver for
+    /// the preview (its note-on was emitted), or nil when nothing is
+    /// emitted: no preview, a frequency without a standards-correct
+    /// note+bend representation (withheld), or after cleanup. Written by
+    /// the render thread; read after a render call (tests) or as an
+    /// informational UI read.
+    public var previewMIDIEmittedNote: UInt8? { previewEmittedNote }
+
+    /// Cumulative count of preview outputs withheld at the representable
+    /// boundary (no note 0...127 ± 2 semitones represents the frequency;
+    /// local audio continues, output is withheld rather than recording a
+    /// wrong pitch).
+    public var previewMIDIUnrepresentableCount: Int { previewUnrepresentableCount }
+
+    /// Cumulative count of MIDI-output messages the transport refused,
+    /// since `init`.
+    public var previewMIDIRefusedCount: Int { previewMIDIRefusals }
+
+    /// The teardown seam's final cleanup: delivers the owed preview
+    /// note-off + center bend through `midiEmitter` (when a note is still
+    /// held by the receiver) and clears the whole preview MIDI-output
+    /// state, so teardown can never leave an owed note behind.
+    ///
+    /// MUST be called only when no render can run concurrently — the AU
+    /// lifecycle contract guarantees initialize/uninitialize/close do not
+    /// race the render thread, and this reads and clears render-thread-
+    /// owned state on the calling lifecycle thread, exactly like
+    /// `releaseResourcesInternal`. Delivered messages carry sample time 0
+    /// (there is no render block context at teardown); refusals still
+    /// count through the shared cleanup helper. Returns true when a
+    /// cleanup was owed (a note-off + center bend delivery was
+    /// attempted); with a nil emitter nothing can be delivered and the
+    /// state simply clears (a note could only be owed if something was
+    /// once delivered, which requires an emitter).
+    @discardableResult
+    public func finalizePreviewMIDIOutput(midiEmitter: ChimeraMIDIOutputEmitter?) -> Bool {
+        let owed = previewEmittedNote
+        if let note = owed {
+            emitPreviewCleanup(note: note, at: 0, via: midiEmitter)
+        }
+        previewOutputHz = nil
+        previewEmittedNote = nil
+        previewOutputPhoneme = nil
+        previewCleanupDebt = false
+        previewOutputRetry = .none
+        return owed != nil && midiEmitter != nil
     }
 
     // MARK: - head snapshot (UI side)

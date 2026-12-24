@@ -142,8 +142,10 @@ final class MirrorAndLifecycleTests: XCTestCase {
     func testPronunciationCatalogMatchesEngineTable() {
         XCTAssertEqual(chimera_phoneme_count(), UInt32(Pronunciation.allCases.count))
         XCTAssertEqual(chimera_phoneme_count(), 99)
-        // The wire dictionary IDs are the engine's own constants.
-        XCTAssertEqual(PronunciationDictionary.ipa.rawValue, UInt8(CHIMERA_NRPN_DICTIONARY_IPA))
+        // The wire dictionary IDs are the protocol's own: IPA 127 and
+        // ARPABET 76 — the latter also the engine's exported
+        // CHIMERA_NRPN_DICTIONARY_ARPABET constant.
+        XCTAssertEqual(PronunciationDictionary.ipa.rawValue, 127)
         XCTAssertEqual(PronunciationDictionary.arpabet.rawValue, UInt8(CHIMERA_NRPN_DICTIONARY_ARPABET))
         for phoneme in Pronunciation.allCases {
             let index = Int(phoneme.rawValue)

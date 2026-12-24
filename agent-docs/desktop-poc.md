@@ -99,14 +99,17 @@ Virtual MIDI is **off by default** and belongs only to the standalone program;
 the AU does not create an endpoint. Use the standalone window's **VIRTUAL
 MIDI** toggle; its status line shows `OFF`, `UNAVAILABLE`, or the enabled
 endpoint name. The window title remains constant. Names include the process
-ID, so multiple standalone instances can publish independent destinations
-simultaneously.
+ID, so multiple standalone instances can publish independent destination/source
+pairs simultaneously.
 
-The endpoint is a CoreMIDI destination through which a DAW sends MIDI 1 note,
-control-change, and pitch-bend messages. The read callback only assembles and
-enqueues complete messages into a bounded preallocated SPSC queue. The GUI
-thread drains that queue and alone calls the engine. Pronunciation uses the
-signed-14-bit NRPN exchange in
+The feature publishes a CoreMIDI destination and source. A DAW sends MIDI 1
+note, control-change, and pitch-bend messages to the destination; the source
+emits user-originated parameter CC and preview-note output for recording. The
+approved CC assignments, preview RPN/pitch-bend sequence, and loop-prevention
+rules are specified in [`midi-output.md`](midi-output.md). The read callback
+only assembles and enqueues complete messages into a bounded preallocated SPSC
+queue. The GUI thread drains that queue and alone calls the engine.
+Pronunciation retains the dictionary-based exchange in
 [`pronunciation-protocol.md`](pronunciation-protocol.md). Note handling keeps
 per-channel key, sustain, and bend state with global last-note priority.
 Turning the endpoint off resets the decoders and note state and releases a
@@ -116,8 +119,11 @@ preview, and a genuine preview release resumes the held key or stops. A stale
 mouse release cannot stop a MIDI-owned voice.
 
 `just test-virtual-midi` builds the platform-free test executable once and
-runs its independent protocol, parser, queue, and voicing scenarios through
-`Scripts/run_tests.py`. It does not require a MIDI device.
+runs its independent protocol, parser, queue, voicing, and output scenarios
+through `Scripts/run_tests.py`. The same recipe runs the `test-vm-engine`
+integration proofs through the real parser, voice arbitration, and synthesis
+engine, including rendered-audio checks for ordinary notes and returned
+preview echoes. Neither part requires a MIDI device.
 
 ## Scope and current model
 

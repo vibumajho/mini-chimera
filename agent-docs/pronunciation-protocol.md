@@ -53,7 +53,7 @@ One canonical encoder emission is:
 | --- | --- | --- | --- |
 | 1 | 99 | 0 | NRPN MSB: select pronunciation parameter 0/0 |
 | 2 | 98 | 0 | NRPN LSB: select pronunciation parameter 0/0 |
-| 3 | 6 | dictionary ID | Select IPA (73) or ARPAbet (76) |
+| 3 | 6 | dictionary ID | Select IPA (127) or ARPAbet (76) |
 | 4 | 38 | phoneme value | Apply the dictionary-local value here |
 | 5 | 101 | 127 | RPN Null MSB: deselect after application |
 | 6 | 100 | 127 | RPN Null LSB: complete deselection |
@@ -62,7 +62,7 @@ The dictionaries are:
 
 | Dictionary | CC6 | CC38 payload |
 | --- | --- | --- |
-| IPA | 73 | Canonical catalog index `0...98`, covering all 99 entries |
+| IPA | 127 | Canonical catalog index + 1: `1...99`, covering all 99 entries; 0 is unused and is not a phoneme |
 | ARPAbet | 76 | Original case-sensitive one-letter byte for catalog rows 0...38 |
 
 A decoder applies a valid pronunciation at CC38. RPN Null is **not** a message
@@ -81,9 +81,10 @@ The canonical Swift implementation is
 [`SwiftPackages/MiniChimera/Sources/ChimeraCore/NRPN.swift`](../SwiftPackages/MiniChimera/Sources/ChimeraCore/NRPN.swift).
 The standalone's matching C decoder is
 [`gui/src/virtual_midi.c`](../gui/src/virtual_midi.c). Their scenario tests cover
-both dictionaries, repeated CC38, unknown dictionary/value pairs, all channels,
-stale selection state, and application without RPN Null.
+both dictionaries, shifted IPA values and the unused zero payload, repeated CC38,
+unknown dictionary/value pairs, all channels, stale selection state, and application
+without RPN Null.
 
 The root `README.md` is human-maintained. Its original ARPAbet dictionary and
 one-letter exchange remain valid; it does not yet document the added IPA dictionary
-(73).
+(127).

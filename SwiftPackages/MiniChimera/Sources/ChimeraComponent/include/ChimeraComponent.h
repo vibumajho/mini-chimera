@@ -25,11 +25,12 @@
 //   * ChimeraComponentGetImplementation maps a live AudioComponentInstance
 //     back to its Swift object (AUCocoaUIBase view factories); the shim keeps
 //     a mutex-guarded registry of open instances.
-//   * ChimeraMIDIOutput* is a preallocated MIDI output event-list context
-//     (six one-word UMP packets per cycle) for the host block installed
-//     through kAudioUnitProperty_MIDIOutputEventListCallback; Create/Destroy
-//     run outside the render thread, Begin/Append on the render thread,
-//     lock-free.
+//   * ChimeraMIDIOutput* is a preallocated MIDI output transport
+//     (CHIMERA_MIDI_MAX_MESSAGES 3-byte channel messages per cycle) laid
+//     out as one-word UMP packets — the MIDIEventList view for the host
+//     block installed through kAudioUnitProperty_MIDIOutputEventListCallback;
+//     Create/Destroy run outside the render thread, Begin/Append on the
+//     render thread, lock-free.
 //
 // All prototypes mirror the dispatch proc typedefs of the installed macOS SDK
 // (AudioComponent.h / AUComponent.h / MusicDevice.h) exactly. Nothing here is
@@ -41,7 +42,7 @@
 #include <AudioToolbox/AudioComponent.h>
 #include <AudioToolbox/AUComponent.h>
 #include <AudioToolbox/MusicDevice.h>
-#include <AudioToolbox/AudioUnitProperties.h> // AUMIDIOutputCallbackStruct
+#include <AudioToolbox/AudioUnitProperties.h> // AudioUnitPropertyID values (kAudioUnitProperty_*)
 
 #ifdef __cplusplus
 extern "C" {
@@ -191,17 +192,43 @@ void * _Nullable ChimeraComponentGetImplementation(
 // MIDI output event-list context
 // (host contract: kAudioUnitProperty_MIDIOutputEventListCallback, ID 63).
 //
-// A preallocated transport for exactly six 3-byte channel messages per
-// render cycle, carried as a bounded MIDIProtocolID_1_0 MIDIEventList of
-// one-word Universal MIDI Packets. Opaque to Swift: created/destroyed
-// outside the render thread; Begin/Append run on the single render-thread
-// owner of the current cycle with no allocation and no internal locking.
-// All message bytes come from Swift — no NRPN or other MIDI semantics
-// exist in C, and nothing is ever converted back to legacy packets.
+// A preallocated transport for exactly CHIMERA_MIDI_MAX_MESSAGES 3-byte
+// channel messages per render cycle. Append lays each message out as a
+// bounded MIDIProtocolID_1_0 MIDIEventList of one-word Universal MIDI
+// Packets for the event-list block, each with its per-message sample
+// offset. Opaque to Swift: created/destroyed outside the render thread;
+// Begin/Append run on the single render-thread owner of the current cycle
+// with no allocation and no internal locking. All message bytes come from
+// Swift — no NRPN, note or other MIDI semantics exist in C, and no
+// deprecated CoreMIDI packet-building API is called.
+//
+// The capacity covers the documented worst case of ONE render cycle,
+// each source once (the application emits at most one pronunciation
+// NRPN per user gesture, and preview ownership transitions at human
+// rates; a same-cycle pile-up beyond the bound refuses further Appends
+// and the kernel's owed-note retry design guarantees a refused
+// note-off/cleanup is re-attempted at the next cycle start, so a
+// refusal can never strand a note on the receiver). One pronunciation
+// transaction is SIX messages; a preview establishment is the
+// six-message snapshot plus the bend and the note-on:
+//   - a pending preview cleanup retried from a previous cycle: 2
+//     (note-off + center bend);
+//   - one preview replacement (stop the previous emitted note, then the
+//     full establishment of the new one): 2 + 8 (the 6-message phoneme
+//     NRPN snapshot, the bend, the note-on);
+//   - one live pitch change crossing a note: 3 (note-off + bend +
+//     note-on);
+//   - one takeover cleanup (a host note-on cancels the preview): 2;
+//   - one pronunciation NRPN echo: 6.
+// That is 23 messages. A combined explicit selection echo followed by a
+// fresh preview's full establishment in the same cycle is 6 + 8 = 14
+// messages; the bound gives headroom for small same-cycle command
+// bursts (extra bend updates, a second NRPN echo).
 //===----------------------------------------------------------------------===//
 
 /// Messages per cycle; a further Append fails instead of truncating.
-#define CHIMERA_MIDI_MAX_MESSAGES 6
+/// See the context comment above for the worst-case accounting.
+#define CHIMERA_MIDI_MAX_MESSAGES 32
 /// Bytes per appended message (complete 3-byte channel messages only).
 #define CHIMERA_MIDI_MESSAGE_BYTES 3
 
@@ -216,23 +243,29 @@ ChimeraMIDIOutputContext * _Nullable ChimeraMIDIOutputCreate(void);
 /// drop the render-side reference first). NULL is ignored.
 void ChimeraMIDIOutputDestroy(ChimeraMIDIOutputContext * _Nullable context);
 
-/// Starts one cycle: resets the event list and stores `packetSampleOffset`
-/// for it. `timeStamp` and `cable` are kept in the signature for call
-/// stability and ignored — the event list carries only per-packet sample
-/// offsets, and the host block's cable argument comes from Swift. Render
-/// thread only, one owner per cycle. Returns 0, or -1 on a NULL context.
+/// Starts one cycle: resets the event-list view and stores
+/// `packetSampleOffset` as the base every appended message's
+/// `offsetSampleFrame` is added to. `timeStamp` and `cable` are
+/// kept in the signature for call stability and ignored — the list carries
+/// only per-packet sample offsets, and the host block's cable argument
+/// comes from Swift. Render thread only, one owner per cycle. Returns 0,
+/// or -1 on a NULL context.
 int ChimeraMIDIOutputBegin(ChimeraMIDIOutputContext * _Nullable context,
                            const AudioTimeStamp * _Nullable timeStamp,
                            Byte cable, UInt64 packetSampleOffset) CA_REALTIME_API;
 
-/// Appends one 3-byte channel message (bytes supplied by Swift) as one
-/// MIDI-1.0 channel-voice UMP word in a fresh packet carrying the cycle's
-/// packetSampleOffset. Allocation-free. Requires Begin first; the shim
-/// enforces the six-message cap itself (capacity is exactly six packets).
-/// Returns 0, or -1 on NULL context, a context with no Begin in progress, or
-/// six messages already appended this cycle.
+/// Appends one 3-byte channel message (bytes supplied by Swift) to the
+/// event-list view: as one MIDI-1.0 channel-voice UMP word in a fresh
+/// event-list packet, time-stamped `packetSampleOffset + offsetSampleFrame`
+/// (the message's sample offset relative to the render block; 0 puts it at
+/// the block's first sample). Allocation-free. Requires Begin first; the
+/// shim enforces the message cap itself (capacity is exactly
+/// CHIMERA_MIDI_MAX_MESSAGES messages).
+/// Returns 0, or -1 on NULL context, a context with no Begin in progress,
+/// or the per-cycle messages already appended.
 int ChimeraMIDIOutputAppend(ChimeraMIDIOutputContext * _Nullable context,
-                            Byte status, Byte data1, Byte data2) CA_REALTIME_API;
+                            Byte status, Byte data1, Byte data2,
+                            UInt64 offsetSampleFrame) CA_REALTIME_API;
 
 /// The cycle's MIDIEventList, or NULL when nothing was appended since Begin
 /// (or the context is NULL). The list is MIDIProtocolID_1_0, its packets

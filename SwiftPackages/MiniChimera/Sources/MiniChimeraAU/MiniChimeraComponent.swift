@@ -85,13 +85,21 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     private static let presetNameCustom = "Custom"
     /// The tail of a released voice, in seconds.
     private static let tailTimeSeconds: Float64 = 3
-    /// The name of the one MIDI output stream.
-    private static let midiOutputName = "Pronunciation NRPN"
+    /// The name of the one MIDI output stream: it carries the
+    /// pronunciation NRPN echo (the six-message transaction) and the
+    /// preview-note exchange (the initial phoneme snapshot, pitch bends,
+    /// note-on/off), so it is no longer named for the pronunciation
+    /// alone.
+    private static let midiOutputName = "Chimera MIDI Output"
     /// The Cocoa view factory's ObjC class name.
     private static let viewFactoryClassName = "MiniChimeraViewFactory"
     /// MIDI 1.0 (kMIDIProtocol_1_0; the CoreMIDI enum case name does not
     /// import into Swift, so the ABI value is spelled out).
     private static let midiProtocol1: UInt32 = 1
+    /// MIDI 2.0 (kMIDIProtocol_2_0): accepted as a host protocol — the
+    /// framework converts the unit's MIDI 1.0 output to the host's
+    /// protocol — but never reported or emitted by this unit.
+    private static let midiProtocol2: UInt32 = 2
     /// Parameter events: 1 is kParameterEvent_Immediate, 2 is
     /// kParameterEvent_Ramped (their SDK constant names do not import
     /// into Swift; the values are the ABI).
@@ -112,13 +120,13 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     /// lifetime, so the realtime path holds a stable object.
     public let engine = ChimeraRenderEngine()
 
-    /// The preallocated legacy MIDI output transport (created here,
+    /// The preallocated MIDI output transport — the event-list view
+    /// delivered through the host's property-63 block (created here,
     /// destroyed in `teardown()`).
     private var midiOutput: OpaquePointer?
-    /// The host's event-list output block (property 63), preferred over the
-    /// legacy callback in `ChimeraMIDIOutputContext`. Installed outside
-    /// render (the host contract: MIDI-output properties change only
-    /// between render cycles); cleared on teardown.
+    /// The host's event-list output block (property 63). Installed
+    /// outside render (the host contract: MIDI-output properties change
+    /// only between render cycles); cleared on teardown.
     private var eventListOutput: AnyObject?
 
     /// The host instance handle, set once in the constructor and handed
@@ -174,17 +182,54 @@ public final class MiniChimeraComponent: @unchecked Sendable {
         teardown()
     }
 
-    /// The `mc_destruct` half: quiesce UI head readers, then release the
-    /// MIDI transport (the host cannot render once Close began; the
-    /// engine object itself follows in the class's deinit, after which
-    /// its snapshot teardown is also gated).
+    /// The `mc_destruct` half: quiesce UI head readers, deliver any preview
+    /// note still owed to the receiver (a Close with a preview's note
+    /// emitted must not strand it), then release the MIDI transport (the
+    /// host cannot render once Close began; the engine object itself
+    /// follows in the class's deinit, after which its snapshot teardown is
+    /// also gated).
     func teardown() {
         headGate.quiesce()
+        deliverFinalPreviewCleanup()
         engine.deallocateRenderResources()
         initialized = false
         if let midiOutput {
             ChimeraMIDIOutputDestroy(midiOutput)
             self.midiOutput = nil
+        }
+    }
+
+    /// The teardown seam's final preview cleanup: when the engine still
+    /// owes the receiver a preview note-off (its note-on was delivered and
+    /// the owning preview ended, or the preview is being destroyed with
+    /// the unit), the note-off + center bend pair is delivered through the
+    /// host's installed event-list block (property 63) once, outside any
+    /// render cycle.
+    ///
+    /// Safety: the AU lifecycle contract guarantees uninitialize/initialize/
+    /// close never race the render thread (the same discipline
+    /// `releaseResourcesInternal` relies on), so reading and clearing the
+    /// render-thread-owned owed-note state here is sound, and the
+    /// component-owned transport context has no concurrent user. The host
+    /// receiver itself was installed for render use — this best-effort
+    /// delivery is the only way a Close/Uninitialize can avoid stranding
+    /// a recorded note, and it runs exactly once (the owed state clears).
+    /// With no receiver installed nothing was ever delivered, so nothing
+    /// can be owed.
+    private func deliverFinalPreviewCleanup() {
+        let context = midiOutput
+        guard let context, eventListOutput != nil else {
+            engine.finalizePreviewMIDIOutput(midiEmitter: nil)
+            return
+        }
+        ChimeraMIDIOutputBegin(context, nil, 0, 0)
+        let emitter: ChimeraMIDIOutputEmitter = { message, _ in
+            ChimeraMIDIOutputAppend(context, message.status, message.controller,
+                                    message.value, 0) == 0
+        }
+        engine.finalizePreviewMIDIOutput(midiEmitter: emitter)
+        if let block = eventListOutput, let list = ChimeraMIDIOutputEventList(context) {
+            _ = unsafeBitCast(block, to: EventListOutputBlock.self)(0, 0, list)
         }
     }
 
@@ -194,8 +239,12 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     /// resources for the current sample rate and maximum block size.
     func initializeUnit() -> OSStatus {
         // A fresh allocation destroys any previous snapshot, so the UI
-        // head readers are quiesced first.
+        // head readers are quiesced first, and a preview note owed to the
+        // receiver from a previous allocation's output (a reallocation can
+        // land while a preview's note is still emitted) is cleaned up
+        // before the realtime state is destroyed.
         headGate.quiesce()
+        deliverFinalPreviewCleanup()
         guard engine.allocateRenderResources(sampleRate: outputFormat.mSampleRate,
                                              maximumFrames: maximumFrames) else {
             return kAudioUnitErr_FailedInitialization
@@ -208,6 +257,7 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     /// kAudioUnitUninitializeSelect.
     func uninitializeUnit() -> OSStatus {
         headGate.quiesce()
+        deliverFinalPreviewCleanup()
         engine.deallocateRenderResources()
         initialized = false
         return noErr
@@ -561,15 +611,6 @@ public final class MiniChimeraComponent: @unchecked Sendable {
             eventListOutput = raw.map { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() }
             return noErr
 
-        case kAudioUnitProperty_ShouldAllocateBuffer:
-            guard scope == kAudioUnitScope_Output, element == 0 else { return kAudioUnitErr_InvalidScope }
-            guard dataSize >= UInt32(MemoryLayout<UInt32>.size) else {
-                return kAudioUnitErr_InvalidPropertyValue
-            }
-            guard !initialized else { return kAudioUnitErr_Initialized }
-            shouldAllocateBuffer = inData.assumingMemoryBound(to: UInt32.self).pointee != 0
-            return noErr
-
         case kAudioUnitProperty_HostMIDIProtocol:
             guard global else { return kAudioUnitErr_InvalidScope }
             guard !initialized else { return kAudioUnitErr_Initialized }
@@ -577,10 +618,24 @@ public final class MiniChimeraComponent: @unchecked Sendable {
                 return kAudioUnitErr_InvalidPropertyValue
             }
             let value = inData.assumingMemoryBound(to: UInt32.self).pointee
-            guard value == Self.midiProtocol1 else {
+            // Every valid MIDIProtocolID is accepted: 1_0 or 2_0. The unit
+            // keeps reporting (and emitting) MIDI 1.0 — the framework
+            // converts its output to the host protocol
+            // (AudioUnitProperties.h, HostMIDIProtocol). 0 (unspecified)
+            // and unknown values are refused.
+            guard value == Self.midiProtocol1 || value == Self.midiProtocol2 else {
                 return kAudioUnitErr_InvalidPropertyValue
             }
             hostMIDIProtocol = value
+            return noErr
+
+        case kAudioUnitProperty_ShouldAllocateBuffer:
+            guard scope == kAudioUnitScope_Output, element == 0 else { return kAudioUnitErr_InvalidScope }
+            guard dataSize >= UInt32(MemoryLayout<UInt32>.size) else {
+                return kAudioUnitErr_InvalidPropertyValue
+            }
+            guard !initialized else { return kAudioUnitErr_Initialized }
+            shouldAllocateBuffer = inData.assumingMemoryBound(to: UInt32.self).pointee != 0
             return noErr
 
         case kAudioUnitProperty_ParameterList, kAudioUnitProperty_ParameterInfo,
@@ -665,7 +720,11 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     /// its end), continuing exactly across render blocks, with nothing
     /// mirrored before the ramp actually runs. A ramped event with a
     /// zero duration is an immediate set of `endValue` at
-    /// `startBufferOffset`.
+    /// `startBufferOffset`. The pronunciation address takes an exact raw
+    /// catalog index on both paths: a fractional or out-of-range
+    /// immediate value or ramp end is a parameter-value error before the
+    /// ring (the engine's own schedule validation repeats the exact
+    /// checks).
     func scheduleParameters(events: UnsafePointer<AudioUnitParameterEvent>, count: UInt32) -> OSStatus {
         guard count > 0 else { return noErr }
         for index in 0..<Int(count) {
@@ -680,6 +739,18 @@ public final class MiniChimeraComponent: @unchecked Sendable {
                 let value = event.eventValues.immediate.value
                 let offset = event.eventValues.immediate.bufferOffset
                 guard value.isFinite else { return kAudioUnitErr_InvalidParameterValue }
+                // The pronunciation address takes an exact raw catalog
+                // index on the immediate path too, exactly like the
+                // setParameter and ramp paths: a fractional or
+                // out-of-range value is a parameter-value error before
+                // the ring (the engine's own schedule validation repeats
+                // the exact checks).
+                if event.parameter == MiniChimeraParameterCatalog.pronunciationAddress {
+                    guard value >= 0, value <= MiniChimeraParameterCatalog.pronunciation.maxValue,
+                          value.rounded(.towardZero) == value else {
+                        return kAudioUnitErr_InvalidParameterValue
+                    }
+                }
                 guard engine.scheduleParameterEvent(address: AUParameterAddress(event.parameter), value: value,
                                                     offsetSampleFrame: offset) else {
                     return kAudioUnitErr_CannotDoInCurrentContext
@@ -793,8 +864,8 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     // MARK: - render
 
     /// kAudioUnitRenderSelect: output bus 0 only. The whole MIDI output
-    /// transaction (Begin, the engine's six-message emission, Flush — one
-    /// host callback) wraps the engine render; pre/post render-notify
+    /// transaction (Begin, the engine's emission, Flush — one host
+    /// callback) wraps the engine render; pre/post render-notify
     /// callbacks are honored around it.
     func render(ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>?,
                 timeStamp: UnsafePointer<AudioTimeStamp>?, bus: AudioUnitElement,
@@ -834,33 +905,52 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     private func renderOnce(timeStamp: UnsafePointer<AudioTimeStamp>, frames: UInt32,
                             ioData: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
         let context = midiOutput
+        let baseTime = AUEventSampleTime(timeStamp.pointee.mSampleTime)
         if let context {
             ChimeraMIDIOutputBegin(context, timeStamp, 0, 0)
         }
-        let emitter: ((MIDIChannelVoiceMessage, AUEventSampleTime) -> Void)?
-        if let context {
-            // Captures the context pointer only — no self, no allocation.
-            emitter = { message, _ in
-                ChimeraMIDIOutputAppend(context, message.status, message.controller, message.value)
+        // The emitter exists only when the transport context AND the
+        // host's event-list output receiver — the property-63 block — are
+        // present: a render with no receiver must never buffer messages
+        // that this cycle will not deliver, and the kernel must never be
+        // told a message was accepted when no receiver can carry it (a
+        // claimed preview note-on with no delivery would leave the
+        // establishment stale once a host installs its callback). With the
+        // emitter nil the kernel keeps the establishment pending instead,
+        // and a receiver installed later settles it at the next cycle
+        // start.
+        let emitter: ChimeraMIDIOutputEmitter?
+        if let context, eventListOutput != nil {
+            // Captures the context pointer and the block's base time only
+            // — no self, no allocation. Each message's sample offset is
+            // its emitting time relative to the block's first sample (the
+            // packets carry that offset; the host adds its own timeline).
+            emitter = { message, time in
+                let offset = time > baseTime ? UInt64(time - baseTime) : 0
+                return ChimeraMIDIOutputAppend(context, message.status, message.controller,
+                                               message.value, offset) == 0
             }
         } else {
             emitter = nil
         }
         var status = engine.render(frameCount: AUAudioFrameCount(frames),
-                                    timestampSampleTime: AUEventSampleTime(timeStamp.pointee.mSampleTime),
+                                    timestampSampleTime: baseTime,
                                     output: ioData,
                                     scheduledEvents: nil,
                                     scheduledEventCount: 0,
                                     midiEmitter: emitter)
-        // The one MIDI-output transaction: the host's event-list block
-        // (property 63) receives everything appended, at the render call's
-        // sample time with output number 0; its status propagates. With no
-        // block installed, nothing is delivered — the engine's state
-        // changes (a queued selection, parameters) still applied above.
-        if let context, let block = eventListOutput,
-           let list = ChimeraMIDIOutputEventList(context) {
-            status = unsafeBitCast(block, to: EventListOutputBlock.self)(
-                AUEventSampleTime(timeStamp.pointee.mSampleTime), 0, list)
+        // The one MIDI-output transaction: the host's installed receiver —
+        // the event-list block (property 63) — receives everything
+        // appended, at the render call's sample time with output number 0;
+        // its status propagates. With no receiver installed, nothing is
+        // delivered — the engine's state changes (a queued selection,
+        // parameters) still applied above.
+        if let context {
+            if let block = eventListOutput,
+               let list = ChimeraMIDIOutputEventList(context) {
+                status = unsafeBitCast(block, to: EventListOutputBlock.self)(
+                    baseTime, 0, list)
+            }
         }
         return status
     }

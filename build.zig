@@ -119,6 +119,8 @@ pub fn build(b: *std.Build) void {
     gui_mod.addIncludePath(b.path("SwiftPackages/MiniChimera/Sources/ChimeraUI/include"));
     gui_mod.linkLibrary(raylib);
     gui_mod.linkLibrary(engine);
+    // virtual_midi.c's preview note math (vm_pout_*) calls log2f.
+    linkMath(gui_mod, target);
     addSDKFrameworkPath(gui_mod);
     const gui = b.addExecutable(.{
         .name = "mini-chimera",
@@ -249,6 +251,9 @@ pub fn build(b: *std.Build) void {
     vm_test_mod.addIncludePath(b.path("gui/src"));
     vm_test_mod.addCSourceFile(.{ .file = b.path("gui/src/virtual_midi.c") });
     vm_test_mod.addCSourceFile(.{ .file = b.path("gui/tests/test_virtual_midi.c") });
+    // virtual_midi.c's preview note math (vm_pout_*) calls log2f; still no
+    // CoreMIDI shim, engine or framework linkage here.
+    linkMath(vm_test_mod, target);
     const vm_test_exe = b.addExecutable(.{
         .name = "virtual_midi_test",
         .root_module = vm_test_mod,
@@ -266,6 +271,65 @@ pub fn build(b: *std.Build) void {
     vm_runner.addArtifactArg(vm_test_exe);
     vm_runner.step.dependOn(&vm_test_exe.step);
     vm_test_step.dependOn(&vm_runner.step);
+
+    // Virtual-MIDI <-> engine integration test (the REAL VirtualMidi
+    // arbitration/apply path in gui/src/virtual_midi.zig driving a real
+    // engine instance and asserting rendered audio — not the C note machine
+    // alone). No window, audio device or
+    // CoreMIDI client: the recorder stand-in (gui/tests/
+    // vm_engine_test_shim.c) is linked INSTEAD of the CoreMIDI shim, so
+    // vm_send captures every staged output message in-process (asserted by
+    // (d)/(e)) while nothing leaves the process, and destination traffic is
+    // fed exactly where the read proc delivers it — vm_parser_bytes into the
+    // shared queue. Bounded: a handful of short renders, well under the
+    // 20-second budget. Runs directly (one deterministic flow — no scenario
+    // fan-out needed).
+    // Proofs: (a) an ordinary channel-1 note-on starts the engine and
+    // renders nonzero samples and its note-off stops it, (b) an output-armed
+    // preview keeps sounding when its own emitted note-on/note-off return
+    // through an external loop (the echo-suppression gate,
+    // vm_pout_echo_suppress, keeps them from the note machine), (c)
+    // later playback of that same recorded note still starts once the
+    // preview has ended (self-disarm), (d) an output-armed accepted preview
+    // start records the CURRENT phoneme's canonical IPA dictionary-127 NRPN
+    // snapshot BEFORE the bend and the note-on — resolved from the very
+    // symbol the preview started with, the protocol's plain six-message
+    // transaction (no placeholder, and no RPN Pitch Bend Sensitivity setup:
+    // receivers keep their own standard ±2 range) — with ONE recording gap
+    // after the flushed snapshot + bend and before the note-on, and (e)
+    // replaying the recorded A->B->C stream from a foreign standalone state
+    // applies the initial A before anything sounds and then B/C in order
+    // (the D->B->C initial-pronunciation regression), plus (f) the
+    // unused-zero no-op contract itself: a CC38 value 0 under the IPA
+    // dictionary and any unknown dictionary (the retired placeholder's
+    // dictionary 0 / value 0 pair included) change no selected phoneme,
+    // articulation, mirror, owner or output (value 0 never resolves to AA).
+    const vm_engine_test_mod = b.createModule(.{
+        .root_source_file = b.path("gui/src/vm_engine_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    vm_engine_test_mod.addImport("c", c_bindings);
+    vm_engine_test_mod.addCSourceFile(.{ .file = b.path("gui/src/virtual_midi.c") });
+    // The recorder stand-in instead of virtual_midi_coremidi.c: the test
+    // asserts the output planners' exact staged stream and stays
+    // CoreMIDI-free (no framework linkage, any platform).
+    vm_engine_test_mod.addCSourceFile(.{ .file = b.path("gui/tests/vm_engine_test_shim.c") });
+    // The shim's quoted #include "virtual_midi.h" does not resolve against
+    // gui/tests/: the platform-free header lives in gui/src.
+    vm_engine_test_mod.addIncludePath(b.path("gui/src"));
+    vm_engine_test_mod.linkLibrary(engine);
+    // virtual_midi.c's preview note math (vm_pout_*) calls log2f.
+    linkMath(vm_engine_test_mod, target);
+    const vm_engine_test = b.addExecutable(.{
+        .name = "vm_engine_test",
+        .root_module = vm_engine_test_mod,
+    });
+
+    const vm_engine_test_step = b.step("test-vm-engine", "Build and run the VirtualMidi+engine integration test (echo-suppression and preview-snapshot proofs)");
+    const vm_engine_run = b.addRunArtifact(vm_engine_test);
+    vm_engine_test_step.dependOn(&vm_engine_run.step);
 }
 
 fn buildRaylib(

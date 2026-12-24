@@ -19,9 +19,11 @@
 ///   `init?(id:)` resolves it through a direct-mapped table covering
 ///   `-109...327` with no hashing or allocation.
 /// - `ipaValue` and `arpabetValue` are the NRPN wire values (CC38) for
-///   the dictionary selected by CC6: 73 (IPA) carries the raw index
-///   `0...98`, and 76 (ARPABET) carries the original case-sensitive
-///   one-letter ASCII byte for the first 39 rows.
+///   the dictionary selected by CC6: 127 (IPA) carries the raw index
+///   shifted one octet upward (`rawValue + 1`, so `1...99` — CC38 = 0
+///   is unused and is not a phoneme), and 76 (ARPABET) carries the
+///   original case-sensitive one-letter ASCII byte for the first 39
+///   rows (unchanged).
 ///
 /// Rows `0...38` are the 39 base ARPAbet phonemes (in the engine's
 /// historical `CH_ARPA` order, unchanged from the 39-entry catalog);
@@ -267,10 +269,12 @@ public enum Pronunciation: UInt8, CaseIterable, Sendable {
     public var id: Int32 { Self.catalog.id[Int(rawValue)] }
 
     /// The row's value in the IPA dictionary: the raw catalog index
-    /// itself (`0...98`, always 7-bit, still the wire protocol's CC38
-    /// payload when CC6 selects the IPA dictionary 73). This wire value
-    /// is deliberately separate from the canonical `id`.
-    public var ipaValue: UInt8 { rawValue }
+    /// shifted one octet upward (`rawValue + 1`, so `1...99`, always
+    /// 7-bit — the wire protocol's CC38 payload when CC6 selects the IPA
+    /// dictionary 127). CC38 = 0 under this dictionary is unused: no row
+    /// names it, so it selects nothing on replay. This wire value is
+    /// deliberately separate from the canonical `id`.
+    public var ipaValue: UInt8 { rawValue &+ 1 }
 
     /// The row's value in the ARPAbet dictionary: the original
     /// case-sensitive one-letter ARPAbet byte (rows `0...38`), or `nil`
@@ -329,21 +333,23 @@ public enum Pronunciation: UInt8, CaseIterable, Sendable {
 /// and the value scheme CC38 uses within it.
 ///
 /// Raw values are the wire IDs the protocol spells (and the engine's
-/// own `CHIMERA_NRPN_DICTIONARY_*` constants): 73 = IPA, 76 = ARPABET.
+/// own `CHIMERA_NRPN_DICTIONARY_*` constants): 127 = IPA, 76 = ARPABET.
 /// Each dictionary maps a `Pronunciation` to and from its own
 /// dictionary-local CC38 value, so adding a dictionary later means
 /// adding a case and its two mappings — no category logic anywhere
-/// else. The IPA dictionary's value is the raw catalog index `0...98`
-/// (`ipaValue`, not the canonical `id`); the ARPAbet dictionary's value
-/// is the original case-sensitive one-letter byte of the first 39 rows
-/// (`arpabetValue`).
+/// else. The IPA dictionary's value is the raw catalog index shifted
+/// one octet upward (`ipaValue`, `1...99`; CC38 = 0 is unused and is
+/// not a phoneme); the ARPAbet dictionary's value is the original
+/// case-sensitive one-letter byte of the first 39 rows (`arpabetValue`,
+/// unchanged).
 public enum PronunciationDictionary: UInt8, CaseIterable, Sendable {
-    /// The IPA dictionary: CC38 carries the raw catalog index `0...98`
-    /// (`ipaValue`; every row selectable; 7-bit safe).
-    case ipa = 73
+    /// The IPA dictionary: CC38 carries the raw catalog index shifted
+    /// one octet upward (`ipaValue`, `1...99`; every row selectable;
+    /// 7-bit safe; `0` is unused and selects nothing).
+    case ipa = 127
     /// The ARPABET dictionary (the original spelling): CC38 carries the
     /// original case-sensitive one-letter byte of the first 39 rows
-    /// (`arpabetValue`).
+    /// (`arpabetValue`; unchanged by the IPA shift).
     case arpabet = 76
 
     /// The dictionary-local CC38 value for a phoneme, or `nil` when the
@@ -357,10 +363,14 @@ public enum PronunciationDictionary: UInt8, CaseIterable, Sendable {
     }
 
     /// The phoneme a dictionary-local CC38 value selects, or `nil` for
-    /// an unknown value in this dictionary.
+    /// an unknown value in this dictionary — in particular for the IPA
+    /// dictionary's unused `0`, which selects nothing instead of row 0.
     public func phoneme(for value: UInt8) -> Pronunciation? {
         switch self {
-        case .ipa: return Pronunciation(rawValue: value & 0x7F)
+        case .ipa:
+            let shifted = value & 0x7F
+            guard shifted != 0 else { return nil } // 0 is unused: no row names it
+            return Pronunciation(rawValue: shifted &- 1)
         case .arpabet: return Pronunciation(arpabetValue: value & 0x7F)
         }
     }

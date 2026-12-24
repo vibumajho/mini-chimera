@@ -252,7 +252,11 @@ enum Driver {
 }
 
 /// A MIDI output collector standing in for the host's MIDI output block.
-final class CollectingEmitter {
+/// Records every delivered message and reports acceptance (`true`) for
+/// each — a test can subclass or replace it to simulate transport
+/// refusals (the base class is deliberately non-final so a same-module
+/// test double can override `receive`).
+class CollectingEmitter {
     struct Entry: Equatable {
         var message: MIDIChannelVoiceMessage
         var sampleTime: AUEventSampleTime
@@ -262,11 +266,36 @@ final class CollectingEmitter {
 
     var count: Int { entries.count }
 
-    func receive(_ message: MIDIChannelVoiceMessage, at sampleTime: AUEventSampleTime) {
+    /// Records one emitted message at its sample time; returns `true`
+    /// (accepted), the emitter contract of `ChimeraRenderEngine.render`.
+    @discardableResult
+    func receive(_ message: MIDIChannelVoiceMessage, at sampleTime: AUEventSampleTime) -> Bool {
         entries.append(Entry(message: message, sampleTime: sampleTime))
+        return true
     }
 
     func reset() { entries.removeAll(keepingCapacity: true) }
+}
+
+/// A collector that refuses messages once a budget of deliveries is
+/// exhausted — the test double for a transport whose capacity ran out.
+/// The kernel's owed-note retry design must recover from exactly this.
+final class BudgetedEmitter: CollectingEmitter {
+    private let budget: Int
+    private(set) var refused: [MIDIChannelVoiceMessage] = []
+
+    init(budget: Int) {
+        self.budget = budget
+        super.init()
+    }
+
+    override func receive(_ message: MIDIChannelVoiceMessage, at sampleTime: AUEventSampleTime) -> Bool {
+        guard count < budget else {
+            refused.append(message)
+            return false
+        }
+        return super.receive(message, at: sampleTime)
+    }
 }
 
 // MARK: - signal assertions
@@ -307,9 +336,10 @@ enum Fixture {
     /// A4 = 440 Hz at note 69.
     static func noteHz(_ note: UInt8) -> Double { 440.0 * pow(2.0, (Double(note) - 69.0) / 12.0) }
 
-    /// The six pronunciation NRPN messages for one phoneme through the
-    /// IPA dictionary (CC6 = 73, CC38 = the raw catalog index / `ipaValue`), as raw
-    /// (status, d1, d2) triples.
+    /// The six-message pronunciation NRPN transaction for one phoneme
+    /// through the IPA dictionary (CC6 = 127, CC38 = the shifted raw
+    /// catalog index / `ipaValue` = raw index + 1), as raw (status, d1,
+    /// d2) triples.
     static func nrpnStream(for phoneme: Pronunciation, channel: UInt8) -> [(status: UInt8, d1: UInt8, d2: UInt8)] {
         var stream: [(UInt8, UInt8, UInt8)] = []
         PronunciationNRPN.forEachMessage(for: phoneme, channel: channel) { message in

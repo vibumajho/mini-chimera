@@ -854,8 +854,9 @@ pub const App = struct {
 
     /// A phoneme list pick: the caller has set phoneme_index to the picked
     /// canonical catalog index; adopt it into the buffer and tell the host
-    /// which canonical IPA is now selected (the plugin host emits the
-    /// pronunciation NRPN; the standalone records its mirror). Which
+    /// which canonical IPA is now selected (both hosts emit the pronunciation
+    /// NRPN for an explicit selection: the plugin through its render output,
+    /// the standalone through its virtual source when enabled). Which
     /// dictionary displayed the pick is irrelevant on the wire. No
     /// allocation.
     fn applyPhonemePick(self: *App) void {

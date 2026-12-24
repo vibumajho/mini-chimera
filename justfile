@@ -20,7 +20,7 @@ test:
 # Scripts/run_tests.py over it (engine-independent: runs without the engine
 # catalog changes).
 test-virtual-midi:
-    zig build test-virtual-midi
+    zig build test-virtual-midi test-vm-engine
 
 # Build only the standalone AUv2 component (no app bundle or registration).
 au: au-selftest

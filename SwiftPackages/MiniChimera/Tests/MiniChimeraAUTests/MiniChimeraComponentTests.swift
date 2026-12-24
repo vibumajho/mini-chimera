@@ -237,16 +237,19 @@ final class MiniChimeraComponentTests: XCTestCase {
         // scope exit.
         let array = Unmanaged<CFArray>.fromOpaque(result.bytes.withUnsafeBytes { $0.load(as: UnsafeRawPointer.self) })
             .takeRetainedValue()
+        // The indexed labels map from the parameter's minimum value
+        // (0): the rows 0...98 in catalog order.
         XCTAssertEqual(CFArrayGetCount(array), 99)
         let first = unsafeBitCast(CFArrayGetValueAtIndex(array, 0), to: CFString.self) as String
         XCTAssertEqual(first, "ɑ (A)")
-        let seventh = unsafeBitCast(CFArrayGetValueAtIndex(array, 7), to: CFString.self) as String
-        XCTAssertEqual(seventh, "ɝ (3`)")
+        let eighth = unsafeBitCast(CFArrayGetValueAtIndex(array, 7), to: CFString.self) as String
+        XCTAssertEqual(eighth, "ɝ (3`)")
         let affricate = unsafeBitCast(CFArrayGetValueAtIndex(array, 16), to: CFString.self) as String
         XCTAssertEqual(affricate, "tʃ (tS)")
         let last = unsafeBitCast(CFArrayGetValueAtIndex(array, 98), to: CFString.self) as String
         XCTAssertEqual(last, "ɚ (@`)")
-        // The labels are exactly the catalog's IPA (X-SAMPA) value labels.
+        // The row labels are exactly the catalog's IPA (X-SAMPA) value
+        // labels.
         XCTAssertEqual(unsafeBitCast(array, to: NSArray.self) as? [String],
                        Pronunciation.allCases.map(\.valueLabel))
         // Any other element is refused.
@@ -331,8 +334,8 @@ final class MiniChimeraComponentTests: XCTestCase {
         XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 5)
 
         // Rejections: unknown id (including the removed dictionary
-        // address), non-finite, wrong scope/element, and a fractional
-        // pronunciation index.
+        // address), non-finite, wrong scope/element, a fractional or
+        // negative pronunciation index.
         XCTAssertEqual(mc_setParameter(box.impl, 0x8002, kAudioUnitScope_Global, 0, 76, 0),
                        kAudioUnitErr_InvalidParameter,
                        "the old dictionary address writes as unknown")
@@ -349,6 +352,14 @@ final class MiniChimeraComponentTests: XCTestCase {
         XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
                                        kAudioUnitScope_Global, 0, 3.5, 0),
                        kAudioUnitErr_InvalidParameterValue)
+        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
+                                       kAudioUnitScope_Global, 0, -0.5, 0),
+                       kAudioUnitErr_InvalidParameterValue,
+                       "a fractional negative value is not an exact index")
+        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
+                                       kAudioUnitScope_Global, 0, -1, 0),
+                       kAudioUnitErr_InvalidParameterValue,
+                       "below the parameter's minimum is out of range")
     }
 
     /// The removed pronunciation dictionary address (0x8002) is refused on
@@ -516,6 +527,19 @@ final class MiniChimeraComponentTests: XCTestCase {
         XCTAssertEqual(events.withUnsafeBytes { raw in
             mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
         }, kAudioUnitErr_InvalidParameterValue)
+
+        // A negative end value is out of the parameter's range.
+        events[0].eventValues.ramp.endValue = -1
+        XCTAssertEqual(events.withUnsafeBytes { raw in
+            mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
+        }, kAudioUnitErr_InvalidParameterValue)
+        // ... and an immediate negative event is the same value error.
+        events[0].eventType = .parameterEvent_Immediate
+        events[0].eventValues.immediate.value = -1
+        events[0].eventValues.immediate.bufferOffset = 0
+        XCTAssertEqual(events.withUnsafeBytes { raw in
+            mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
+        }, kAudioUnitErr_InvalidParameterValue)
     }
 
     // MARK: render
@@ -613,7 +637,28 @@ final class MiniChimeraComponentTests: XCTestCase {
             .takeRetainedValue()
         XCTAssertEqual(CFArrayGetCount(array), 1)
         let name = unsafeBitCast(CFArrayGetValueAtIndex(array, 0), to: CFString.self) as String
-        XCTAssertEqual(name, "Pronunciation NRPN")
+        XCTAssertEqual(name, "Chimera MIDI Output")
+    }
+
+    /// kAudioUnitProperty_MIDIOutputEventListCallback (63) is write-only:
+    /// a get is refused even with a full-size buffer.
+    func testMIDIOutputEventListCallbackIsWriteOnly() {
+        var size: UInt32 = 0
+        var writable = DarwinBoolean(false)
+        XCTAssertEqual(mc_getPropertyInfo(box.impl, kAudioUnitProperty_MIDIOutputEventListCallback,
+                                          kAudioUnitScope_Global, 0, &size, &writable), noErr)
+        XCTAssertEqual(size, UInt32(MemoryLayout<UnsafeRawPointer>.size))
+        XCTAssertTrue(writable.boolValue)
+        XCTAssertEqual(mc_getPropertyInfo(box.impl, kAudioUnitProperty_MIDIOutputEventListCallback,
+                                          kAudioUnitScope_Output, 0, &size, nil),
+                       kAudioUnitErr_InvalidScope)
+
+        var scratch = [UInt8](repeating: 0, count: MemoryLayout<UnsafeRawPointer>.size)
+        XCTAssertEqual(scratch.withUnsafeMutableBytes { raw in
+            var ioSize = UInt32(MemoryLayout<UnsafeRawPointer>.size)
+            return mc_getProperty(box.impl, kAudioUnitProperty_MIDIOutputEventListCallback,
+                                  kAudioUnitScope_Global, 0, raw.baseAddress, &ioSize)
+        }, kAudioUnitErr_InvalidProperty, "write-only property")
     }
 
     // MARK: misc properties
@@ -658,13 +703,23 @@ final class MiniChimeraComponentTests: XCTestCase {
                                       &moreFrames, 4), kAudioUnitErr_Initialized)
     }
 
-    func testHostMIDIProtocolAcceptsOnlyMIDI1() {
+    func testHostMIDIProtocolAcceptsValidProtocols() {
+        // Every valid MIDIProtocolID is accepted: 1_0 and 2_0 (the unit
+        // keeps reporting — and emitting — MIDI 1.0; the framework
+        // converts output to the host protocol).
         var one: UInt32 = 1
         XCTAssertEqual(mc_setProperty(box.impl, kAudioUnitProperty_HostMIDIProtocol, kAudioUnitScope_Global, 0,
                                       &one, 4), noErr)
         var two: UInt32 = 2
         XCTAssertEqual(mc_setProperty(box.impl, kAudioUnitProperty_HostMIDIProtocol, kAudioUnitScope_Global, 0,
-                                      &two, 4), kAudioUnitErr_InvalidPropertyValue)
+                                      &two, 4), noErr)
+        // 0 is kMIDIProtocol_Unspecified — refused, like unknown values.
+        var zero: UInt32 = 0
+        XCTAssertEqual(mc_setProperty(box.impl, kAudioUnitProperty_HostMIDIProtocol, kAudioUnitScope_Global, 0,
+                                      &zero, 4), kAudioUnitErr_InvalidPropertyValue)
+        var three: UInt32 = 3
+        XCTAssertEqual(mc_setProperty(box.impl, kAudioUnitProperty_HostMIDIProtocol, kAudioUnitScope_Global, 0,
+                                      &three, 4), kAudioUnitErr_InvalidPropertyValue)
     }
 
     /// kAudioUnitProperty_SupportsMPE: read-only UInt32 with the exact

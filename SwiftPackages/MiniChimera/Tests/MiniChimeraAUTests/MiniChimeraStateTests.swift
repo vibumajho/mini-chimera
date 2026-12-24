@@ -84,9 +84,10 @@ final class MiniChimeraStateTests: XCTestCase {
         XCTAssertNil(MiniChimeraParameterCatalog.masterGain.unitName)
     }
 
-    /// Pronunciation: 99 labels in catalog order — each canonical IPA
-    /// followed by its ASCII X-SAMPA in parentheses — matching both the
-    /// ChimeraCore mirror and the engine catalog; default row 0 (ɑ).
+    /// Pronunciation: the 99 IPA labels in catalog order — each
+    /// canonical IPA followed by its ASCII X-SAMPA in parentheses —
+    /// matching both the ChimeraCore mirror and the engine catalog;
+    /// range 0...98, default row 0 (ɑ).
     func testPronunciationLabels() throws {
         let labels = MiniChimeraParameterCatalog.pronunciation.valueStrings
         XCTAssertEqual(labels?.count, 99)
@@ -104,7 +105,8 @@ final class MiniChimeraStateTests: XCTestCase {
         }
         XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.minValue, 0)
         XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.maxValue, 98)
-        XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.defaultValue, Float(Pronunciation.aa.rawValue))
+        XCTAssertEqual(MiniChimeraParameterCatalog.pronunciation.defaultValue, Float(Pronunciation.aa.rawValue),
+                       "the default is an actual row")
     }
 
     /// The removed pronunciation dictionary address (0x8002) is not a
@@ -125,7 +127,9 @@ final class MiniChimeraStateTests: XCTestCase {
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, 5), 2)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, -5), 0)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, 150), 98)
-        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, -3), 0)
+        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, -3), 0,
+                       "values below the parameter's minimum clamp to row 0")
+        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, -1), 0)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(0, .nan), MiniChimeraParameterCatalog.definition(id: 0)!.defaultValue)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, .infinity),
             MiniChimeraParameterCatalog.defaultGain)

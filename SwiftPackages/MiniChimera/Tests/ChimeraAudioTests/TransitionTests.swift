@@ -56,7 +56,8 @@ final class TransitionTests: XCTestCase {
         return result.left
     }
 
-    /// The six-message pronunciation NRPN for one phoneme, at one offset.
+    /// The six-message pronunciation NRPN transaction for one phoneme,
+    /// at one offset.
     private func nrpn(_ phoneme: Pronunciation, at offset: Int = 0, channel: UInt8 = 0)
         -> [(offset: Int, status: UInt8, d1: UInt8, d2: UInt8)] {
         Fixture.nrpnStream(for: phoneme, channel: channel).map { (offset, $0.status, $0.d1, $0.d2) }
@@ -175,10 +176,16 @@ final class TransitionTests: XCTestCase {
         XCTAssertTrue(engine.enqueueSelectedPhoneme(.uw, emitMIDI: true, channel: 3))
         let blockTimestamp = time
         _ = render(frames: 1024, collector: collector)
-        XCTAssertEqual(collector.count, 6, "the explicit UI send emits exactly once (six messages)")
+        XCTAssertEqual(collector.count, 6,
+                       "the explicit UI send emits exactly once (six messages)")
         XCTAssertEqual(collector.entries.map(\.message), PronunciationNRPN.messages(for: .uw, channel: 3))
         XCTAssertTrue(collector.entries.allSatisfy { $0.sampleTime == blockTimestamp },
                       "emitted at the current block timestamp")
+        // The transaction carries the IPA dictionary and the shifted
+        // value at its CC6/CC38.
+        XCTAssertEqual(Array(collector.entries.map(\.message)[0..<6].map(\.value)),
+                       [0, 0, 127, Pronunciation.uw.ipaValue, 127, 127],
+                       "the transaction selects through the IPA dictionary")
         XCTAssertEqual(engine.selected, .uw)
         XCTAssertEqual(engine.voice.soundingPhoneme, .uw, "the UI selection transitioned the voice")
         XCTAssertTrue(engine.mirroredSelection().isStarted)

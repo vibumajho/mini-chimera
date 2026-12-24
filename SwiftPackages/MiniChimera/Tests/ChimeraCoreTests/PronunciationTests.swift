@@ -223,31 +223,35 @@ final class PronunciationTests: XCTestCase {
 
     // MARK: dictionary-local values
 
-    /// The IPA dictionary's value is the raw catalog index itself
-    /// (`ipaValue`, not the canonical `id`): all 99 rows, always 7-bit.
-    func testIPADictionaryValuesAreTheRawCatalogIndices() {
+    /// The IPA dictionary's value is the raw catalog index shifted one
+    /// octet upward (`ipaValue` = `rawValue + 1`, not the canonical
+    /// `id`): all 99 rows, always 7-bit, with `0` left over unused.
+    func testIPADictionaryValuesAreTheShiftedRawCatalogIndices() {
         for phoneme in Pronunciation.allCases {
-            XCTAssertEqual(phoneme.ipaValue, phoneme.rawValue)
+            XCTAssertEqual(phoneme.ipaValue, phoneme.rawValue &+ 1)
+            XCTAssertGreaterThanOrEqual(phoneme.ipaValue, 1, "0 is unused, never a row")
             XCTAssertLessThanOrEqual(phoneme.ipaValue, 0x7F)
             XCTAssertNotEqual(Int32(phoneme.ipaValue), phoneme.id,
                               "wire value and canonical ID stay distinct")
         }
-        XCTAssertEqual(Pronunciation.iy.ipaValue, 10)
-        XCTAssertEqual(Pronunciation.rhoticSchwa.ipaValue, 98)
+        XCTAssertEqual(Pronunciation.aa.ipaValue, 1)
+        XCTAssertEqual(Pronunciation.iy.ipaValue, 11)
+        XCTAssertEqual(Pronunciation.rhoticSchwa.ipaValue, 99)
     }
 
     /// The canonical IDs did not change the NRPN wire contract: IPA
-    /// dictionary remains 73 with CC38 = `ipaValue` (raw index 0...98),
-    /// ARPABET remains 76 with CC38 = `arpabetValue` (original
-    /// one-letter byte). Both stay separate from `id`.
+    /// dictionary is 127 with CC38 = `ipaValue` (the raw index shifted
+    /// one octet upward, `1...99`; `0` is unused), ARPABET remains 76
+    /// with CC38 = `arpabetValue` (original one-letter byte). Both stay
+    /// separate from `id`.
     func testCanonicalIDsDoNotChangeNRPNWireValues() throws {
-        XCTAssertEqual(PronunciationDictionary.ipa.rawValue, 73)
+        XCTAssertEqual(PronunciationDictionary.ipa.rawValue, 127)
         XCTAssertEqual(PronunciationDictionary.arpabet.rawValue, 76)
         XCTAssertEqual(PronunciationDictionary.allCases.count, 2)
         for (index, phoneme) in Pronunciation.allCases.enumerated() {
-            XCTAssertEqual(phoneme.ipaValue, UInt8(index), "IPA wire value \(phoneme.ipa)")
-            XCTAssertEqual(PronunciationDictionary.ipa.value(for: phoneme), UInt8(index))
-            XCTAssertEqual(PronunciationDictionary.ipa.phoneme(for: UInt8(index)), phoneme)
+            XCTAssertEqual(phoneme.ipaValue, UInt8(index) &+ 1, "IPA wire value \(phoneme.ipa)")
+            XCTAssertEqual(PronunciationDictionary.ipa.value(for: phoneme), UInt8(index) &+ 1)
+            XCTAssertEqual(PronunciationDictionary.ipa.phoneme(for: UInt8(index) &+ 1), phoneme)
         }
         for phoneme in Pronunciation.allCases[0..<39] {
             let arpabetValue = try XCTUnwrap(phoneme.arpabetValue)
@@ -260,38 +264,38 @@ final class PronunciationTests: XCTestCase {
 
         // A row whose canonical ID matches neither wire value: ch/tʃ.
         XCTAssertEqual(Pronunciation.ch.id, -103)
-        XCTAssertEqual(Pronunciation.ch.ipaValue, 16)
+        XCTAssertEqual(Pronunciation.ch.ipaValue, 17)
         XCTAssertEqual(Pronunciation.ch.arpabetValue, UInt8(ascii: "C"))
         let ipa = PronunciationNRPN.messages(for: .ch, channel: 0)
         XCTAssertEqual(ipa[2].controller, 6)
-        XCTAssertEqual(ipa[2].value, 73)
+        XCTAssertEqual(ipa[2].value, 127)
         XCTAssertEqual(ipa[3].controller, 38)
-        XCTAssertEqual(ipa[3].value, 16, "CC38 stays the raw catalog index")
+        XCTAssertEqual(ipa[3].value, 17, "CC38 stays the shifted raw catalog index")
         let arpabet = PronunciationNRPN.messages(for: .ch, dictionary: .arpabet, channel: 0)
         XCTAssertEqual(arpabet[2].controller, 6)
         XCTAssertEqual(arpabet[2].value, 76)
         XCTAssertEqual(arpabet[3].controller, 38)
         XCTAssertEqual(arpabet[3].value, UInt8(ascii: "C"))
 
-        // Rows spanning the ID classes keep their unchanged wire values.
+        // Rows spanning the ID classes keep their shifted wire values.
         XCTAssertEqual(Pronunciation.aa.id, 305)
-        XCTAssertEqual(Pronunciation.aa.ipaValue, 0)
+        XCTAssertEqual(Pronunciation.aa.ipaValue, 1)
         XCTAssertEqual(Pronunciation.iy.id, 301)
-        XCTAssertEqual(Pronunciation.iy.ipaValue, 10)
+        XCTAssertEqual(Pronunciation.iy.ipaValue, 11)
         XCTAssertEqual(Pronunciation.aw.id, -2)
-        XCTAssertEqual(Pronunciation.aw.ipaValue, 4)
+        XCTAssertEqual(Pronunciation.aw.ipaValue, 5)
         XCTAssertEqual(Pronunciation.er.id, -6)
-        XCTAssertEqual(Pronunciation.er.ipaValue, 7)
+        XCTAssertEqual(Pronunciation.er.ipaValue, 8)
         XCTAssertEqual(Pronunciation.er.arpabetValue, UInt8(ascii: "R"))
     }
 
-    /// The dictionary IDs are the wire constants: 73 IPA, 76 ARPABET —
+    /// The dictionary IDs are the wire constants: 127 IPA, 76 ARPABET —
     /// and nothing else exists.
     func testDictionaryRawValues() {
-        XCTAssertEqual(PronunciationDictionary.ipa.rawValue, 73)
+        XCTAssertEqual(PronunciationDictionary.ipa.rawValue, 127)
         XCTAssertEqual(PronunciationDictionary.arpabet.rawValue, 76)
         XCTAssertEqual(PronunciationDictionary.allCases.count, 2)
-        XCTAssertEqual(Set(PronunciationDictionary.allCases.map(\.rawValue)), [73, 76])
+        XCTAssertEqual(Set(PronunciationDictionary.allCases.map(\.rawValue)), [127, 76])
     }
 
     /// Both dictionaries map their values in both directions: all 99
@@ -313,9 +317,11 @@ final class PronunciationTests: XCTestCase {
             XCTAssertNil(PronunciationDictionary.arpabet.value(for: phoneme),
                          "\(phoneme.ipa) has no ARPAbet value")
         }
-        // Unknown values in a known dictionary select nothing: every
-        // 0...98 is a valid IPA index, so only 99...127 are unknown.
-        for unknown in [UInt8(99), 100, 127] {
+        // Unknown values in a known dictionary select nothing. The IPA
+        // dictionary's unused 0 and the values beyond the shifted row
+        // range (100...127) are all unknown; every 1...99 is a valid
+        // shifted row value.
+        for unknown: UInt8 in [0, 100, 105, 127] {
             XCTAssertNil(PronunciationDictionary.ipa.phoneme(for: unknown),
                          "IPA value \(unknown) selects nothing")
         }
@@ -325,19 +331,36 @@ final class PronunciationTests: XCTestCase {
         }
     }
 
+    /// The IPA dictionary's zero payload is unused: value 0 resolves to
+    /// nothing on replay — never row 0 (AA) — while the dictionary
+    /// otherwise round-trips shifted row values.
+    func testIPADictionaryZeroIsUnusedAndSelectsNothing() {
+        XCTAssertNil(PronunciationDictionary.ipa.phoneme(for: 0),
+                     "CC38 = 0 under the IPA dictionary is unused, never AA")
+        XCTAssertNil(PronunciationDictionary.ipa.phoneme(for: 0x80),
+                     "even a masked 0 stays unused")
+        XCTAssertEqual(PronunciationDictionary.ipa.phoneme(for: 1), .aa,
+                       "the shifted values start at AA = 1")
+        XCTAssertEqual(PronunciationDictionary.ipa.phoneme(for: 99), .rhoticSchwa,
+                       "and end at row 98 = 99")
+    }
+
     /// The two dictionaries' value spaces stay isolated: an ARPAbet
     /// one-letter byte is not an IPA index, and an IPA index is not a
     /// one-letter byte.
     func testDictionaryValueSpacesAreIsolated() {
-        // 105 is IY's one-letter ARPAbet byte, and not a catalog index.
+        // 105 is IY's one-letter ARPAbet byte, and beyond the shifted
+        // IPA row values (1...99).
         XCTAssertNil(PronunciationDictionary.ipa.phoneme(for: 105))
-        // 10 is IY's catalog index, and byte 10 is no one-letter byte.
+        // 10 is IY's shifted IPA value minus one — as a raw one-letter
+        // byte 10 is no ARPAbet symbol.
         XCTAssertNil(PronunciationDictionary.arpabet.phoneme(for: 10))
         // The lower overlap stays distinct per dictionary: byte 97 ('a')
-        // is AA's one-letter, row 97 is ɯ in the IPA dictionary.
+        // is AA's one-letter, IPA value 97 is row 96 (ɨ) in the IPA
+        // dictionary.
         XCTAssertEqual(PronunciationDictionary.arpabet.phoneme(for: 97), .aa)
-        XCTAssertEqual(PronunciationDictionary.ipa.phoneme(for: 97), .barredU)
-        XCTAssertNotEqual(Pronunciation.aa, .barredU)
+        XCTAssertEqual(PronunciationDictionary.ipa.phoneme(for: 97), .barredI)
+        XCTAssertNotEqual(Pronunciation.aa, .barredI)
     }
 
     // MARK: lossless initializers

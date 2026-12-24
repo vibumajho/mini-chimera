@@ -32,17 +32,22 @@ private enum CC {
 
 /// Encoder for the pronunciation exchange: one NRPN parameter (0/0)
 /// where CC6 selects the pronunciation dictionary and CC38 carries the
-/// dictionary-local phoneme value.
+/// dictionary-local phoneme value. One emission is one complete
+/// six-message transaction.
 public enum PronunciationNRPN {
+    /// Messages in one complete transaction (selection, dictionary,
+    /// value, RPN Null pair).
+    public static let transactionMessageCount = 6
+
     /// Emits the six 3-byte channel voice messages for one `phoneme`
     /// under `dictionary` (default: the IPA dictionary — CC38 carries
-    /// the raw catalog index / `ipaValue`, not the canonical `id`), in
-    /// exact protocol order, on
-    /// `channel` (0...15), calling `body` once per message:
+    /// the shifted raw index / `ipaValue`, not the canonical `id`), in
+    /// exact protocol order, on `channel` (0...15), calling `body` once
+    /// per message. One complete transaction, which applies at its CC38:
     ///
     ///   1. CC99 = 0 (NRPN MSB — parameter 0)
     ///   2. CC98 = 0 (NRPN LSB — the pronunciation selection 0/0)
-    ///   3. CC6  = the dictionary ID (73 IPA, 76 ARPABET)
+    ///   3. CC6  = the dictionary ID (127 IPA, 76 ARPABET)
     ///   4. CC38 = the dictionary-local phoneme value — the selection
     ///      applies here
     ///   5. CC101 = 127 (RPN Null MSB)
@@ -64,23 +69,33 @@ public enum PronunciationNRPN {
             preconditionFailure("the \(dictionary.name) dictionary cannot encode \(phoneme.ipa)")
         }
         let status: UInt8 = 0xB0 | channel
+        // The selection applies at the transaction's CC38.
+        forEachTransaction(dictionaryID: dictionary.rawValue, value: value,
+                           status: status, body)
+    }
+
+    /// One complete six-message transaction (selection, dictionary,
+    /// value, RPN Null pair) on the prepared `status` byte.
+    private static func forEachTransaction(dictionaryID: UInt8,
+                                           value: UInt8,
+                                           status: UInt8,
+                                           _ body: (MIDIChannelVoiceMessage) -> Void) {
         body(MIDIChannelVoiceMessage(status: status, controller: CC.nrpnMSB, value: 0))
         body(MIDIChannelVoiceMessage(status: status, controller: CC.nrpnLSB, value: 0))
         body(MIDIChannelVoiceMessage(status: status, controller: CC.dataEntryMSB,
-                                     value: dictionary.rawValue))
+                                     value: dictionaryID))
         body(MIDIChannelVoiceMessage(status: status, controller: CC.dataEntryLSB, value: value))
         body(MIDIChannelVoiceMessage(status: status, controller: CC.rpnMSB, value: CC.null))
         body(MIDIChannelVoiceMessage(status: status, controller: CC.rpnLSB, value: CC.null))
     }
 
-    /// The same six messages as
-    /// `forEachMessage(for:dictionary:channel:_:)`, as an Array for
-    /// ordinary callers and tests.
+    /// The same six messages as `forEachMessage(for:dictionary:channel:_:)`,
+    /// as an Array for ordinary callers and tests.
     public static func messages(for phoneme: Pronunciation,
                                 dictionary: PronunciationDictionary = .ipa,
                                 channel: UInt8) -> [MIDIChannelVoiceMessage] {
         var messages: [MIDIChannelVoiceMessage] = []
-        messages.reserveCapacity(6)
+        messages.reserveCapacity(transactionMessageCount)
         forEachMessage(for: phoneme, dictionary: dictionary, channel: channel) { messages.append($0) }
         return messages
     }
@@ -112,9 +127,11 @@ public enum PronunciationNRPN {
 /// have been seen — never a required terminator, data applies at its
 /// own CC38 — and a new NRPN selection voids any in-flight Null, so
 /// stale halves from an earlier transaction never terminate a later
-/// one. The decoder never decodes arbitrary numeric parameter IDs. It
-/// is a plain struct with fixed-size state — no classes, locks or I/O,
-/// no allocation in `consume` — safe for realtime render-thread use.
+/// one. The decoder never decodes arbitrary numeric parameter IDs.
+/// The IPA dictionary's unused zero value (CC38 = 0) and any unknown
+/// dictionary/value pair select nothing. It is a plain struct with
+/// fixed-size state — no classes, locks or I/O, no allocation in
+/// `consume` — safe for realtime render-thread use.
 public struct PronunciationDecoder: Sendable {
     /// CC99 was 0 for the selection currently being opened.
     private var nrpnMSBIsZero = false

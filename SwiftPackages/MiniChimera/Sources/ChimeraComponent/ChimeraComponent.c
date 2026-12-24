@@ -420,18 +420,21 @@ ChimeraComponentGetImplementation(AudioComponentInstance instance)
 }
 
 //===----------------------------------------------------------------------===//
-// MIDI output event-list context.
+// MIDI output transport context.
 //
-// The component's whole MIDI output is a bounded MIDIProtocolID_1_0
-// MIDIEventList: every Append writes one MIDI-1.0 channel-voice word
-// (MIDI1UPChannelVoiceMessage, MIDIMessages.h) as a fresh packet carrying
-// the cycle's packetSampleOffset. One-word packets span 16 bytes
-// (offsetof(MIDIEventPacket, words) == 12 plus one word), so six of them
-// fit contiguously and stay 8-byte aligned. No legacy MIDIPacketList is
-// built and no deprecated CoreMIDI packet API is used; the Swift render
-// path hands the list to the host's AUMIDIEventListBlock
-// (kAudioUnitProperty_MIDIOutputEventListCallback) and never converts
-// back to legacy packets.
+// The component's whole MIDI output is one bounded set of channel messages
+// per render cycle (CHIMERA_MIDI_MAX_MESSAGES of them), laid out by Append
+// as a MIDIProtocolID_1_0 MIDIEventList of one-word UMP packets
+// (MIDI1UPChannelVoiceMessage, MIDIMessages.h) for the host block
+// (kAudioUnitProperty_MIDIOutputEventListCallback). Every packet carries
+// the cycle's packetSampleOffset base plus the message's own
+// offsetSampleFrame as its time stamp; the Swift render path delivers the
+// list through that block only when a host installed one.
+//
+// Layout: one-word packets span 16 bytes (offsetof(MIDIEventPacket,
+// words) == 12 plus one word), contiguous and 8-byte aligned under the
+// MIDIEventPacketNext rule. The per-cycle bound and its worst-case
+// accounting are documented in the header.
 //===----------------------------------------------------------------------===//
 
 // One Universal MIDI Packet of one MIDI-1.0 channel-voice word: the packet
@@ -439,7 +442,8 @@ ChimeraComponentGetImplementation(AudioComponentInstance instance)
 // (MIDIEventPacketNext rule: no trailing padding between packets).
 #define CHIMERA_MIDI_UMP_PACKET_SPAN \
     ((size_t)offsetof(MIDIEventPacket, words) + sizeof(UInt32))
-// Total usable bytes of the event-list storage: six one-word packets.
+// Total usable bytes of the event-list storage: CHIMERA_MIDI_MAX_MESSAGES
+// one-word packets.
 #define CHIMERA_MIDI_UMP_LIST_CAPACITY \
     ((size_t)offsetof(MIDIEventList, packet) \
       + (size_t)CHIMERA_MIDI_MAX_MESSAGES * CHIMERA_MIDI_UMP_PACKET_SPAN)
@@ -451,8 +455,9 @@ struct ChimeraMIDIOutputContext {
         Byte bytes[CHIMERA_MIDI_UMP_LIST_CAPACITY];
     } umpStorage;
     MIDIEventPacket * _Nullable umpCursor; // next free packet; NULL until Begin
-    UInt64 packetSampleOffset;              // Begin's offset, written into every packet
-    UInt32 appendedMessages;                // hard six-per-cycle cap (see Append)
+    UInt64 packetSampleOffset;              // Begin's base offset, added to
+                                            // every message's own offset
+    UInt32 appendedMessages;                // hard per-cycle cap (see Append)
 };
 
 _Static_assert(offsetof(MIDIEventPacket, words)
@@ -463,15 +468,15 @@ _Static_assert(CHIMERA_MIDI_UMP_PACKET_SPAN % 8 == 0,
                "aligned under the MIDIEventPacketNext rule");
 _Static_assert(sizeof(((struct ChimeraMIDIOutputContext *)NULL)->umpStorage)
                >= CHIMERA_MIDI_UMP_LIST_CAPACITY,
-               "UMP storage covers six one-word packets");
+               "UMP storage covers every bounded one-word packet");
 _Static_assert(offsetof(struct ChimeraMIDIOutputContext, umpStorage) % 8 == 0,
                "the union keeps UMP packet[0] 8-byte aligned");
 
 ChimeraMIDIOutputContext * _Nullable
 ChimeraMIDIOutputCreate(void)
 {
-    // calloc: cursor == NULL (Append refused until Begin), list empty.
-    // Outside RT by contract; no synchronization needed.
+    // calloc: the cursor == NULL (Append refused until Begin), the view
+    // empty. Outside RT by contract; no synchronization needed.
     return calloc(1, sizeof(struct ChimeraMIDIOutputContext));
 }
 
@@ -487,7 +492,7 @@ ChimeraMIDIOutputBegin(ChimeraMIDIOutputContext * _Nullable context,
                        Byte cable, UInt64 packetSampleOffset)
     CA_REALTIME_API
 {
-    (void)timeStamp; // kept for call-signature stability; the event list
+    (void)timeStamp; // kept for call-signature stability; the view
     (void)cable;     // carries only per-packet sample offsets
     if (context == NULL) {
         return -1;
@@ -502,18 +507,23 @@ ChimeraMIDIOutputBegin(ChimeraMIDIOutputContext * _Nullable context,
 
 int
 ChimeraMIDIOutputAppend(ChimeraMIDIOutputContext * _Nullable context,
-                        Byte status, Byte data1, Byte data2)
+                        Byte status, Byte data1, Byte data2,
+                        UInt64 offsetSampleFrame)
     CA_REALTIME_API
 {
     if (context == NULL || context->umpCursor == NULL) {
         return -1;
     }
-    // Exactly six 3-byte messages per cycle: the AU's one-transaction
-    // output contract (the pronunciation NRPN), and the storage bound.
+    // Exactly CHIMERA_MIDI_MAX_MESSAGES 3-byte messages per cycle: the
+    // storage bound. A further Append fails instead of truncating; the
+    // Swift kernel tracks what was delivered and re-attempts a refused
+    // note-off/cleanup at the next cycle start, so a refusal can never
+    // strand a note on the receiver.
     if (context->appendedMessages >= CHIMERA_MIDI_MAX_MESSAGES) {
         return -1;
     }
-    context->umpCursor->timeStamp = (MIDITimeStamp)context->packetSampleOffset;
+    context->umpCursor->timeStamp = (MIDITimeStamp)
+        (context->packetSampleOffset + offsetSampleFrame);
     context->umpCursor->wordCount = 1;
     context->umpCursor->words[0] =
         MIDI1UPChannelVoiceMessage(0, (UInt8)(status >> 4),
@@ -521,7 +531,6 @@ ChimeraMIDIOutputAppend(ChimeraMIDIOutputContext * _Nullable context,
     context->umpCursor =
         (MIDIEventPacket *)&context->umpCursor->words[1];
     context->umpStorage.list.numPackets++;
-
     context->appendedMessages++;
     return 0;
 }

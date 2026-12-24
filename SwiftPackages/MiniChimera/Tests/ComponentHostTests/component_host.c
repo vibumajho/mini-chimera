@@ -20,8 +20,8 @@
  *      kAudioUnitProperty_MIDIOutputEventListCallback (63) with an
  *      AUMIDIEventListBlock, before Initialize — the SDK-documented host
  *      order: HostMIDIProtocol, MIDIOutputEventListCallback, Initialize;
- *   4. send the six pronunciation NRPN CCs selecting IY through the IPA
- *      dictionary (CC6 = 73, CC38 = the canonical catalog index 10),
+ *   4. send the pronunciation NRPN CCs selecting IY through the IPA
+ *      dictionary (CC6 = 127, CC38 = the shifted catalog index 11),
  *      then note-on 69 velocity 100 — through legacy-byte
  *      MusicDeviceMIDIEvent calls, which modern macOS converts into a
  *      MIDIEventList and delivers to the component's 0x0107 entry,
@@ -41,18 +41,22 @@
  *
  * MIDI contract
  * -------------
- * The component implements ONLY the event-list MIDI surface: input via
- * kMusicDeviceMIDIEventListSelect (0x0107), output via
- * kAudioUnitProperty_MIDIOutputEventListCallback (63; write-only, the
- * value is the AUMIDIEventListBlock pointer). That is also what modern
- * macOS (26/27) requires of hosts: the system AUv2 dispatch converts
- * legacy MusicDeviceMIDIEvent bytes to a MIDIEventList and calls 0x0107
- * without a null check (a NULL answer would SIGSEGV the host), and a
- * legacy kAudioUnitProperty_MIDIOutputCallback (48) set would be
- * converted into a 63 set on the plugin anyway. The host therefore
- * asserts the capabilities up front (hard checks, not gates) and uses
- * the event-list paths exclusively; there is no legacy-callback
- * fallback.
+ * Input is event-list-only: kMusicDeviceMIDIEventListSelect (0x0107).
+ * That is also what modern macOS (26/27) requires of hosts: the system
+ * AUv2 dispatch converts legacy MusicDeviceMIDIEvent bytes to a
+ * MIDIEventList and calls 0x0107 without a null check (a NULL answer
+ * would SIGSEGV the host). The host asserts that up front (hard checks,
+ * not gates) and uses the event-list input path exclusively.
+ *
+ * MIDI output is the event-list block (kAudioUnitProperty_
+ * MIDIOutputEventListCallback, 63; write-only, the value is the
+ * AUMIDIEventListBlock pointer) — the receiver modern hosts (Logic Pro's
+ * internal MIDI In ← instrument output routing) install to record an
+ * instrument's MIDI output. This test installs 63 up front (the
+ * SDK-documented order); without a UI preview nothing emits here, so the
+ * exact preview bytes/order/offsets through the receiver are proven by
+ * the Swift component tests (the UI seam is reachable there, not from
+ * plain C).
  *
  * Any failed check reports to stderr and exits 1 at the first failure.
  * Exit codes: 0 all checks passed, 1 a check failed. The whole run is a
@@ -290,13 +294,14 @@ static void check_pronunciation(AudioUnit unit, float expected, const char *phas
               (double)expected, phase);
 }
 
-/* The six speech-synth-nrpn-poc pronunciation messages (ChimeraCore
+/* The speech-synth-nrpn-poc pronunciation messages (ChimeraCore
  * PronunciationNRPN protocol order) selecting IY through the IPA
- * dictionary: CC6 carries the dictionary ID (73), CC38 the canonical
- * catalog index of IY (10) — followed by note-on 69 velocity 100 on
- * MIDI channel 1. Every event is scheduled at offset 0, so all seven
- * apply in order at the next render. The bytes are legacy MIDI on
- * purpose: modern macOS converts each MusicDeviceMIDIEvent call into a
+ * dictionary: CC6 carries the dictionary ID (127), CC38 the shifted
+ * catalog index of IY (11 = raw index 10 + 1; CC38 = 0 is unused and
+ * selects nothing) — followed by note-on 69 velocity 100 on MIDI
+ * channel 1. Every event is scheduled at offset 0, so all seven apply
+ * in order at the next render. The bytes are legacy MIDI on purpose:
+ * modern macOS converts each MusicDeviceMIDIEvent call into a
  * MIDIProtocolID_1_0 MIDIEventList and routes it to the component's
  * kMusicDeviceMIDIEventListSelect (0x0107) entry, which is exactly the
  * path this test must prove. */
@@ -308,8 +313,8 @@ static void send_pronunciation_and_note(MusicDeviceComponent unit)
     } NRPN_IY[] = {
         {99, 0},    /* NRPN MSB: parameter 0/... */
         {98, 0},    /* NRPN LSB: ...0 — the pronunciation selection */
-        {6, 73},    /* data entry MSB: the IPA dictionary */
-        {38, 10},   /* data entry LSB: IY's canonical catalog index */
+        {6, 127},   /* data entry MSB: the IPA dictionary */
+        {38, 11},   /* data entry LSB: IY's shifted catalog index (10 + 1) */
         {101, 127}, /* RPN MSB null */
         {100, 127}, /* RPN LSB null: transaction end */
     };
@@ -491,6 +496,29 @@ int main(int argc, char **argv)
     CHECK(g_midiOut.calls == 0);
     CHECK(g_midiOut.packets == 0);
     CHECK(g_midiOut.words == 0);
+
+    /* Unused-payload replay safety: a fresh IPA selection whose data is
+     * the unused zero (CC38 = 0) is a no-op — it never selects row 0 and
+     * never moves the mirror — and the selection survives it. */
+    {
+        static const struct {
+            UInt32 controller;
+            UInt32 value;
+        } NRPN_IY_ZERO[] = {
+            {99, 0},
+            {98, 0},
+            {6, 127},
+            {38, 0}, /* the IPA dictionary's unused zero: no selection, never AA */
+        };
+        size_t i;
+        for (i = 0; i < sizeof NRPN_IY_ZERO / sizeof NRPN_IY_ZERO[0]; i++) {
+            CHECK_OS(MusicDeviceMIDIEvent(unit, 0xB0, NRPN_IY_ZERO[i].controller,
+                                          NRPN_IY_ZERO[i].value, 0),
+                     "MusicDeviceMIDIEvent (pronunciation unused-zero replay)");
+        }
+    }
+    check_pronunciation(unit, 10.0f, "the replayed unused zero left IY selected");
+    CHECK(g_midiOut.calls == 0);
 
     /* ARPABET-dictionary interoperability: the original dictionary (76)
      * carries IY's original case-sensitive one-letter byte 'i' (105).

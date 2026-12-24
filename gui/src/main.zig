@@ -12,13 +12,16 @@
 //!   - one CHIMERA engine instance, driven from this thread only, handed to
 //!     the shared UI through the MCUIHost wrappers below — the same routing
 //!     every host uses, so the UI never calls the engine directly;
-//!   - the standalone-only virtual-MIDI destination (gui/src/virtual_midi.*):
-//!     off by default (no CoreMIDI client/destination exists until toggled),
-//!     toggled from the shared UI's in-window control with the actual status
-//!     published back to that control, and drained on this thread — the
-//!     CoreMIDI callback only enqueues complete messages into bounded
-//!     preallocated storage and never touches the engine, allocation or
-//!     UI/audio.
+//!   - the standalone-only virtual-MIDI destination and source (gui/src/
+//!     virtual_midi.*): off by default (no CoreMIDI client/endpoint exists
+//!     until toggled), toggled from the shared UI's in-window control with
+//!     the actual status published back to that control, incoming messages
+//!     drained on this thread — the CoreMIDI callback only enqueues
+//!     complete messages into bounded preallocated storage and never
+//!     touches the engine, allocation or UI/audio — and UI-originated
+//!     output (parameter CCs, preview notes, pronunciation selections)
+//!     sent through the source (see the wrapper comments below and
+//!     gui/src/virtual_midi.zig).
 //!
 //! Licenses of the parts bound here: raylib (zlib, vendor/raylib), raygui
 //! (zlib, vendor/raygui), the CHIMERA engine (MIT, engine/). This file is
@@ -90,8 +93,11 @@ fn refillAudio(
 /// select_phoneme records the pick in HostState.selected — the mirror
 /// get_phoneme returns — exactly like the plugin host records its mirror on
 /// enqueue. A sounding standalone voice (MIDI or mouse preview) transitions
-/// to the pick; a silent one only arms it. The plugin host also emits the
-/// pronunciation NRPN.
+/// to the pick; a silent one only arms it. Both hosts also emit the
+/// pronunciation NRPN for an explicit selection: the plugin through its
+/// render-cycle MIDI output, the standalone through the virtual source when
+/// enabled (vm.pronunciationSelected — emitted even for a re-selection of
+/// the same phoneme, AU uiSelectPhoneme parity).
 /// The context every wrapper receives: the engine, the selected phoneme's
 /// catalog index (the standalone's get_phoneme mirror), and the virtual-MIDI
 /// arbitration state the preview wrappers route through.
@@ -125,11 +131,31 @@ fn hostGetParameter(context: ?*anyopaque, parameter: c_int) callconv(.c) f32 {
 }
 
 fn hostSetParameter(context: ?*anyopaque, parameter: c_int, value: f32) callconv(.c) void {
-    _ = c.chimera_set_parameter(ctxEngine(context), ui.paramAt(@intCast(parameter)), value);
+    // UI-originated change: apply to the engine, then record the accepted
+    // (engine-held) value as the mapped channel-1 CC when it actually
+    // changed — the standalone's parameter-automation output path.
+    const st = ctxState(context) orelse return;
+    const p = ui.paramAt(@intCast(parameter));
+    const before = c.chimera_get_parameter(st.engine, p);
+    _ = c.chimera_set_parameter(st.engine, p, value);
+    const after = c.chimera_get_parameter(st.engine, p);
+    st.vm.parameterChanged(@intCast(parameter), before, after);
 }
 
 fn hostSetBodyMix(context: ?*anyopaque, gender: f32, age: f32) callconv(.c) void {
-    _ = c.chimera_set_body_mix(ctxEngine(context), gender, age);
+    // UI-originated mix change: apply atomically, then record only the
+    // sides the engine actually accepted changed (the XY pad and wheel
+    // nudges often move one side at a time).
+    const st = ctxState(context) orelse return;
+    const gender_param = ui.paramAt(@intCast(c.CHIMERA_PARAM_GENDER));
+    const age_param = ui.paramAt(@intCast(c.CHIMERA_PARAM_AGE));
+    const before_gender = c.chimera_get_parameter(st.engine, gender_param);
+    const before_age = c.chimera_get_parameter(st.engine, age_param);
+    _ = c.chimera_set_body_mix(st.engine, gender, age);
+    const after_gender = c.chimera_get_parameter(st.engine, gender_param);
+    const after_age = c.chimera_get_parameter(st.engine, age_param);
+    st.vm.parameterChanged(@intCast(c.CHIMERA_PARAM_GENDER), before_gender, after_gender);
+    st.vm.parameterChanged(@intCast(c.CHIMERA_PARAM_AGE), before_age, after_age);
 }
 
 fn hostGetPitch(context: ?*anyopaque) callconv(.c) f32 {
@@ -155,6 +181,15 @@ fn hostSelectPhoneme(context: ?*anyopaque, symbol: [*c]const u8) callconv(.c) vo
     if (symbol == null) return;
     const idx = c.chimera_phoneme_index(symbol);
     if (idx < 0) return;
+    // UI-originated selection output, placed after the canonical index
+    // resolved and before the same-index return: the canonical IPA
+    // dictionary-127 NRPN transaction leaves through the virtual source (when
+    // enabled) so a DAW records the pick and recorded preview notes play
+    // back with the selected phoneme. Every resolved selection emits once —
+    // even a re-selection of the same phoneme (AU uiSelectPhoneme parity);
+    // unknown symbols never resolve here and emit nothing, and incoming
+    // pronunciation transfers apply directly with no output.
+    st.vm.pronunciationSelected(idx);
     if (idx == st.selected) return; // unchanged pick: never re-articulates (AU parity)
     st.selected = idx;
     // AU selection semantics: while a voice is sounding (a MIDI note or the
@@ -176,7 +211,9 @@ fn hostStartPreview(context: ?*anyopaque, symbol: [*c]const u8, hz: f32) callcon
     // The mouse preview takes the engine through the AU's arbitration: at its
     // preview pitch (a manual pitch dragged while MIDI owned the voice is
     // honored here), with the MIDI key stack preserved for the release to
-    // resume. 0 = CHIMERA_OK (the hold is held only when this succeeds).
+    // resume. 0 = CHIMERA_OK (the hold is held only when this succeeds). On
+    // acceptance the virtual source records the started symbol's phoneme
+    // snapshot before the preview note (see vm.VirtualMidi.previewStart).
     const st = ctxState(context) orelse return -1;
     if (symbol == null) return -1;
     return st.vm.previewStart(st.engine, symbol, hz);

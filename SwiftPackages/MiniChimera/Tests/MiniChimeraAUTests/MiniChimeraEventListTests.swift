@@ -3,13 +3,14 @@
  *
  * MIDIEventList compatibility tests: the UMP input entry
  * (kMusicDeviceMIDIEventListSelect 0x0107) and the event-list output
- * property (kAudioUnitProperty_MIDIOutputEventListCallback 63), driven
+ * property (kAudioUnitProperty_MIDIOutputEventListCallback 63) — driven
  * directly through the mc_* callbacks with a fake instance — the same
  * path the macOS AU dispatch exercises when a host calls
- * MusicDeviceMIDIEvent / sets property 48.
+ * MusicDeviceMIDIEvent or sets an output property.
  */
 
 import AudioToolbox
+import ChimeraComponent
 import ChimeraCore
 import ChimeraEngine
 import MiniChimeraAU
@@ -160,6 +161,33 @@ final class MiniChimeraEventListTests: XCTestCase {
         }
     }
 
+    /// The UI's hold-to-sound preview start on the main thread: accepted
+    /// when it returns 0.
+    @discardableResult
+    private func uiStartPreview(_ hz: Float) -> Int32 {
+        let target = component
+        return MainActor.assumeIsolated {
+            target.uiStartPreview("i", hz)
+        }
+    }
+
+    /// The UI's preview release on the main thread.
+    private func uiStopPreview() {
+        let target = component
+        MainActor.assumeIsolated {
+            target.uiStopPreview()
+        }
+    }
+
+    /// The mirror's started state on the main thread.
+    @discardableResult
+    private func uiIsStarted() -> Bool {
+        let target = component
+        return MainActor.assumeIsolated {
+            target.uiIsStarted()
+        }
+    }
+
     @discardableResult
     private func render(frames: Int, sampleTime: Double) -> OSStatus {
         let buffers = EventListRenderBox(frameCapacity: frames)
@@ -198,13 +226,13 @@ final class MiniChimeraEventListTests: XCTestCase {
 
     /// The six pronunciation NRPN words for IY on channel 0, in protocol
     /// order (matches ChimeraCore's PronunciationNRPN message stream):
-    /// CC6 carries the IPA dictionary (73), CC38 the canonical catalog
-    /// index of IY (10).
+    /// CC6 carries the IPA dictionary (127), CC38 the shifted catalog
+    /// index of IY (11 = raw index 10 + 1).
     private let iyWords: [UInt32] = [
         ump1(status: 0xB0, data1: 99, data2: 0),
         ump1(status: 0xB0, data1: 98, data2: 0),
-        ump1(status: 0xB0, data1: 6, data2: 73),
-        ump1(status: 0xB0, data1: 38, data2: 10),
+        ump1(status: 0xB0, data1: 6, data2: 127),
+        ump1(status: 0xB0, data1: 38, data2: 11),
         ump1(status: 0xB0, data1: 101, data2: 127),
         ump1(status: 0xB0, data1: 100, data2: 127),
     ]
@@ -213,8 +241,8 @@ final class MiniChimeraEventListTests: XCTestCase {
 
     func testEventListInputTwoPacketsWithOffsets() {
         XCTAssertEqual(initialize(), noErr)
-        // Packet A (ts 0, base offset 100): the selection completes; packet
-        // B (ts 3): the RPN null transaction end at offset 103.
+        // Packet A (ts 0, base offset 100): the selection completes;
+        // packet B (ts 3): the RPN null transaction end at offset 103.
         withEventList(packets: [
             (0, [iyWords[0], iyWords[1], iyWords[2], iyWords[3]]),
             (3, [iyWords[4], iyWords[5]]),
@@ -335,8 +363,8 @@ final class MiniChimeraEventListTests: XCTestCase {
         XCTAssertEqual(initialize(), noErr)
 
         // The UI's explicit phoneme send: the engine's render drain emits
-        // exactly the six-message pronunciation NRPN (channel 0), delivered
-        // as one block call — the only MIDI-output transaction.
+        // exactly the six-message pronunciation NRPN (channel 0),
+        // delivered as one block call — the only MIDI-output transaction.
         uiSelectIY()
         XCTAssertEqual(render(frames: 256, sampleTime: 44100), noErr)
 
@@ -394,5 +422,231 @@ final class MiniChimeraEventListTests: XCTestCase {
         XCTAssertEqual(initialize(), noErr)
         XCTAssertEqual(mc_setProperty(box.impl, kAudioUnitProperty_HostMIDIProtocol,
                                       kAudioUnitScope_Global, 0, &one, 4), kAudioUnitErr_Initialized)
+    }
+
+    // MARK: preview-note recording
+
+    /// The pronunciation NRPN words for one phoneme on channel 0, in
+    /// protocol order (the initial snapshot's six-message encoding). For
+    /// IY this is exactly `iyWords`.
+    private func nrpnWords(_ phoneme: Pronunciation) -> [UInt32] {
+        PronunciationNRPN.messages(for: phoneme, channel: 0).map {
+            ump1(status: $0.status, data1: $0.controller, data2: $0.value)
+        }
+    }
+
+    /// The full preview-start transaction for one exact-semitone `note`
+    /// (its bend is the center 8192), in wire order: the previewed
+    /// phoneme's six-message NRPN snapshot first, the bend, then the
+    /// note-on at velocity 127 — 8 messages. No sensitivity setup rides
+    /// along: receivers use their standard ±2 range.
+    private func previewStartWords(_ phoneme: Pronunciation, note: UInt8) -> [UInt32] {
+        nrpnWords(phoneme) + [
+            ump1(status: 0xE0, data1: 0x00, data2: 0x40), // bend 8192 (center)
+            ump1(status: 0x90, data1: note, data2: 127),  // velocity 127
+        ]
+    }
+
+    /// The normal release: note-off once, then the center bend.
+    private let previewStopWords57: [UInt32] = [
+        ump1(status: 0x80, data1: 57, data2: 0),
+        ump1(status: 0xE0, data1: 0x00, data2: 0x40),
+    ]
+
+    func testPreviewNoteRecordingThroughTheEventListOutput() {
+        let eventList = installEventListRecorder()
+        XCTAssertEqual(initialize(), noErr)
+
+        // An accepted preview start records the full 8-message sequence
+        // — the phoneme snapshot first, then the bend, the note-on — at
+        // the cycle's sample offset, in one block call.
+        XCTAssertEqual(uiStartPreview(220), 0)
+        XCTAssertEqual(render(frames: 256, sampleTime: 44100), noErr)
+        XCTAssertEqual(eventList.calls.count, 1, "one event-list block call")
+        if let call = eventList.calls.first {
+            XCTAssertEqual(call.sampleTime, 44100)
+            XCTAssertEqual(call.cable, 0)
+            XCTAssertEqual(call.protocolID, 1)
+            XCTAssertEqual(call.words, previewStartWords(.iy, note: 57))
+            XCTAssertEqual(call.timestamps, Array(repeating: UInt64(0), count: 8),
+                           "every packet at the cycle's sample offset")
+        }
+
+        // The release records note-off + center bend, exactly once.
+        uiStopPreview()
+        XCTAssertEqual(render(frames: 256, sampleTime: 44100 + 256), noErr)
+        XCTAssertEqual(eventList.calls.count, 2)
+        XCTAssertEqual(eventList.calls.last?.words, previewStopWords57)
+        XCTAssertEqual(eventList.calls.last?.timestamps, Array(repeating: UInt64(0), count: 2))
+
+        // A stale stop emits nothing.
+        uiStopPreview()
+        XCTAssertEqual(render(frames: 256, sampleTime: 44100 + 512), noErr)
+        XCTAssertEqual(eventList.calls.count, 2)
+    }
+
+    /// A render cycle with no property-63 block installed has no MIDI
+    /// output receiver: the kernel must not claim a delivered note-on for
+    /// a preview started in such a cycle (previously the transport
+    /// buffered the messages and the kernel claimed emission although no
+    /// host block ever carried them). Installing a block later settles
+    /// the pending establishment at the next cycle start with the full
+    /// sequence — snapshot included.
+    func testPreviewStartWithoutOutputBlockClaimsNothingAndSettlesWhenInstalledLater() {
+        XCTAssertEqual(initialize(), noErr)
+
+        // The preview starts and sounds with no receiver: nothing is
+        // delivered, and nothing is claimed as emitted.
+        XCTAssertEqual(uiStartPreview(220), 0)
+        XCTAssertEqual(render(frames: 256, sampleTime: 44100), noErr)
+        XCTAssertTrue(uiIsStarted(),
+                      "the preview sounds locally without any MIDI output")
+        XCTAssertNil(component.engine.previewMIDIEmittedNote,
+                     "without a host block nothing was delivered and nothing is claimed")
+
+        // Installing the block afterwards settles the pending
+        // establishment at the next cycle's start: the full start
+        // transaction — snapshot included — arrives exactly once, then
+        // nothing further.
+        let eventList = installEventListRecorder()
+        XCTAssertEqual(render(frames: 256, sampleTime: 44100 + 256), noErr)
+        XCTAssertEqual(eventList.calls.count, 1, "the settled establishment is one delivery")
+        if let call = eventList.calls.first {
+            XCTAssertEqual(call.sampleTime, 44100 + 256)
+            XCTAssertEqual(call.cable, 0)
+            XCTAssertEqual(call.protocolID, 1)
+            XCTAssertEqual(call.words, previewStartWords(.iy, note: 57))
+            XCTAssertEqual(call.timestamps, Array(repeating: UInt64(0), count: 8),
+                           "every packet at the settling cycle's sample offset")
+        }
+        XCTAssertEqual(component.engine.previewMIDIEmittedNote, 57,
+                       "the note-on is claimed only once it was actually delivered")
+
+        // A quiet cycle with the block installed emits nothing further.
+        XCTAssertEqual(render(frames: 256, sampleTime: 44100 + 512), noErr)
+        XCTAssertEqual(eventList.calls.count, 1)
+    }
+
+    func testPronunciationEchoAndPreviewShareOneCycleWithinCapacity() {
+        let eventList = installEventListRecorder()
+        XCTAssertEqual(initialize(), noErr)
+
+        // Both commands queue before one render: the pronunciation NRPN
+        // echo for the selected phoneme (6 words) and the preview's full
+        // establishment — snapshot (6) + bend + note-on (8) — ride the
+        // same cycle in command order: 14 messages, inside the transport
+        // bound. The helper previews
+        // canonical "i", so the preview's own phoneme is .iy here — the
+        // same phoneme as the just-made selection, meaning the snapshot
+        // directly repeats the echo's transaction (the protocol mandates
+        // the re-presentation: a recording starts with the phoneme the
+        // note sounds as, regardless of what was echoed earlier). The
+        // differing-phoneme case is exercised at the kernel level
+        // (PreviewMIDIOutputTests: a .uw selection followed by an .aa
+        // preview).
+        uiSelectIY()
+        XCTAssertEqual(uiStartPreview(440), 0)
+        XCTAssertEqual(render(frames: 256, sampleTime: 88200), noErr)
+        XCTAssertEqual(eventList.calls.count, 1)
+        let expectedWords = iyWords + previewStartWords(.iy, note: 69)
+        XCTAssertEqual(eventList.calls.first?.words, expectedWords)
+        XCTAssertEqual(eventList.calls.first?.words.count, 14)
+
+        // The release rides the next cycle alone.
+        uiStopPreview()
+        XCTAssertEqual(render(frames: 256, sampleTime: 88200 + 256), noErr)
+        XCTAssertEqual(eventList.calls.count, 2)
+        XCTAssertEqual(eventList.calls.last?.words, [
+            ump1(status: 0x80, data1: 69, data2: 0),
+            ump1(status: 0xE0, data1: 0x00, data2: 0x40),
+        ])
+    }
+
+    func testUninitializeDeliversTheOwedPreviewCleanup() {
+        let eventList = installEventListRecorder()
+        XCTAssertEqual(initialize(), noErr)
+        XCTAssertEqual(uiStartPreview(220), 0)
+        XCTAssertEqual(render(frames: 256, sampleTime: 44100), noErr)
+        XCTAssertEqual(eventList.calls.count, 1, "the note-on was delivered")
+
+        // Uninitialize with the preview's note still emitted (the UI
+        // hold was never released): the teardown seam delivers the owed
+        // note-off + center bend exactly once, outside the render cycle.
+        XCTAssertEqual(mc_uninitialize(box.impl), noErr)
+        XCTAssertEqual(eventList.calls.count, 2)
+        if let call = eventList.calls.last {
+            XCTAssertEqual(call.sampleTime, 0, "no render block context at teardown")
+            XCTAssertEqual(call.cable, 0)
+            XCTAssertEqual(call.protocolID, 1)
+            XCTAssertEqual(call.words, previewStopWords57)
+        }
+        XCTAssertNil(component.engine.previewMIDIEmittedNote,
+                     "the owed state cleared with the delivery")
+
+        // A second uninitialize (or the final close) emits nothing: the
+        // cleanup is exactly once.
+        XCTAssertEqual(mc_uninitialize(box.impl), noErr, "uninitialize is idempotent")
+        XCTAssertEqual(eventList.calls.count, 2)
+    }
+}
+
+/// The ChimeraMIDIOutput transport contract itself: the per-cycle bound,
+/// the refusal past it, and the per-message sample offsets landing in
+/// each packet's timeStamp.
+final class ChimeraMIDIOutputTransportTests: XCTestCase {
+    func testCapacityBoundRefusalAndPerMessageOffsets() {
+        guard let context = ChimeraMIDIOutputCreate() else {
+            return XCTFail("the transport context allocates")
+        }
+        defer { ChimeraMIDIOutputDestroy(context) }
+
+        XCTAssertEqual(ChimeraMIDIOutputBegin(context, nil, 0, 0), 0)
+        let capacity = Int(CHIMERA_MIDI_MAX_MESSAGES)
+        XCTAssertEqual(capacity, 32,
+                       "the bound covers the documented worst case (23 messages) plus headroom; a pronunciation NRPN echo plus a full preview establishment is 6 + 8 = 14")
+        for index in 0..<capacity {
+            XCTAssertEqual(ChimeraMIDIOutputAppend(context, 0x90, UInt8(index % 128), 127,
+                                                   UInt64(index * 10)), 0,
+                           "append \(index) within the bound")
+        }
+        XCTAssertEqual(ChimeraMIDIOutputAppend(context, 0x90, 99, 127, 0), -1,
+                       "the per-cycle bound refuses further appends instead of truncating")
+
+        // The list carries exactly the bound's one-word packets, each
+        // stamped with its own offset.
+        guard let list = ChimeraMIDIOutputEventList(context) else {
+            return XCTFail("the cycle's event list is available")
+        }
+        XCTAssertEqual(list.pointee.protocol.rawValue, 1, "MIDIProtocolID 1_0")
+        XCTAssertEqual(list.pointee.numPackets, UInt32(capacity))
+        var cursor = UnsafeRawPointer(list).advanced(by: MemoryLayout<MIDIEventList>.offset(of: \.packet) ?? 8)
+        for index in 0..<capacity {
+            let wordCount = cursor.load(fromByteOffset: 8, as: UInt32.self)
+            XCTAssertEqual(wordCount, 1)
+            let low = cursor.load(as: UInt32.self)
+            let high = cursor.load(fromByteOffset: 4, as: UInt32.self)
+            XCTAssertEqual(UInt64(low) | UInt64(high) << 32, UInt64(index * 10),
+                           "packet \(index) carries its own sample offset")
+            cursor = cursor.advanced(by: 12 + Int(wordCount) * 4)
+        }
+    }
+
+    func testEmptyCycleAndNoBeginRefuseTheEventList() {
+        guard let context = ChimeraMIDIOutputCreate() else {
+            return XCTFail("the transport context allocates")
+        }
+        defer { ChimeraMIDIOutputDestroy(context) }
+        XCTAssertNil(ChimeraMIDIOutputEventList(context), "no Begin yet")
+        XCTAssertEqual(ChimeraMIDIOutputBegin(context, nil, 0, 0), 0)
+        XCTAssertNil(ChimeraMIDIOutputEventList(context), "nothing appended: refuse rather than publish an empty list")
+        XCTAssertEqual(ChimeraMIDIOutputAppend(context, 0xB0, 101, 0, 7), 0)
+        guard let list = ChimeraMIDIOutputEventList(context) else {
+            return XCTFail("the cycle's event list is available")
+        }
+        XCTAssertEqual(list.pointee.numPackets, 1)
+        var cursor = UnsafeRawPointer(list).advanced(by: MemoryLayout<MIDIEventList>.offset(of: \.packet) ?? 8)
+        let low = cursor.load(as: UInt32.self)
+        let high = cursor.load(fromByteOffset: 4, as: UInt32.self)
+        XCTAssertEqual(UInt64(low) | UInt64(high) << 32, 7, "the single packet carries its offset")
     }
 }
