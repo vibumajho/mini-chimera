@@ -75,8 +75,8 @@ extern "C" {
  * The embedding app's engine access, copied by mcui_create(). `context` is
  * passed back untouched (the host's engine or view object). Callbacks use
  * the engine's public semantics: parameter indices are ChimeraParameter
- * values, gender/age and all parameter values are clamped by the host, and
- * pitch is Hz (> 0, finite).
+ * values, all parameter values are clamped by the host, gender/age normalize
+ * to zero for the fixed-Male engine, and pitch is Hz (> 0, finite).
  */
 
 typedef struct MCUIHost {
@@ -90,8 +90,10 @@ typedef struct MCUIHost {
      * to the render-thread engine / NRPN stream). */
     void (*set_parameter)(void *context, int parameter, float value);
 
-    /* Set both blend controls atomically: gender 0 male -> 1 female,
-     * age 0 adult -> 1 child (chimera_set_body_mix semantics). */
+    /* Reserved body-mix callback, retained for future real anatomical
+     * structures. The current X-Y pad and readouts are disabled and the UI
+     * never calls this; the fixed-Male host normalizes finite values to zero
+     * (chimera_set_body_mix semantics). */
     void (*set_body_mix)(void *context, float gender, float age);
 
     /* Current fundamental frequency in Hz. */
@@ -144,9 +146,10 @@ typedef struct MCUIHost {
      *   - grid sliders: begin with the FIRST changed value of an
      *     engagement, end when the button is released (a no-change release
      *     never begins one) or on focus loss / mcui_cancel;
-     *   - XY pad: gender and age begin together when the pad captures the
-     *     pointer and end together on release / focus loss / mcui_cancel
-     *     (set_body_mix stays the value path);
+     *   - XY pad (dormant while body mixing is disabled): gender and age
+     *     begin together when the pad captures the pointer and end together
+     *     on release / focus loss / mcui_cancel (set_body_mix stays the
+     *     value path);
      *   - wheel steps and accepted inline text commits: one synchronous
      *     begin+end pair wrapped around the single applied change (no events
      *     for invalid or cancelled edits).
@@ -181,7 +184,8 @@ MCUI *mcui_create(const MCUIHost *host);
  * mirrors (see also gui/src/ui.zig, syncFromHost) — no separate host call
  * is needed, and the sync never writes back to the host, so it cannot loop:
  *
- *   - every parameter is refreshed from get_parameter;
+ *   - every parameter is refreshed from get_parameter, then gender/age are
+ *     pinned to zero while the body-mix controls are disabled;
  *   - the pitch display and note label are refreshed from get_pitch (the
  *     note-list selection itself is popup browsing state and never moves);
  *   - the selected phoneme, its canonical catalog index, its category label
@@ -277,6 +281,20 @@ void mcui_platform_close(void);
  * the next frame's pressed/released edges come from the injections that
  * follow). The standalone app never calls this: its EndDrawing does it. */
 void mcui_platform_finish_frame(void);
+
+/* The currently requested raylib mouse cursor (MouseCursor enum; the last
+ * value passed to SetMouseCursor — MOUSE_CURSOR_DEFAULT before the first
+ * request; the backend normalizes InitWindow's MOUSE_CURSOR_ARROW seed in
+ * mcui_platform_init's InitPlatform). The UI requests it every frame:
+ * MOUSE_CURSOR_NOT_ALLOWED over the dormant body-mix X-Y pad and
+ * gender/age readouts, MOUSE_CURSOR_DEFAULT everywhere else. The request
+ * rides each view's CoreData snapshot (it lives in CORE.Input.Mouse.cursor),
+ * so a host mirroring it onto the native cursor must read it while that
+ * view's snapshot is live — right after its mcui_frame — and only for the
+ * view containing the pointer (.operationNotAllowed for
+ * MOUSE_CURSOR_NOT_ALLOWED, .arrow otherwise). The standalone app does
+ * not need this: raylib's own backend applies SetMouseCursor directly. */
+int mcui_platform_mouse_cursor(void);
 
 /* -------------------------------------------------------- multi-view state ---
  *

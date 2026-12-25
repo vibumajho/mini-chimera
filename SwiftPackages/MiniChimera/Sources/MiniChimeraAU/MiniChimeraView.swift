@@ -56,6 +56,13 @@
 // numeric editors' digits, minus, period, %, Enter, Backspace, arrows, tab,
 // Shift and the other text-editing keys), and the event's characters are
 // injected as Unicode codepoints so layout-dependent glyphs reach raygui.
+//
+// The frame's requested raylib cursor is read back after mcui_frame
+// (mcui_platform_mouse_cursor; the request rides each view's CORE
+// snapshot) and mirrored onto the native NSCursor — .operationNotAllowed
+// over the dormant body-mix controls, .arrow otherwise — only by the view
+// currently containing the pointer, restored to .arrow on exit/teardown
+// when that view had actually applied the not-allowed cursor.
 
 import AppKit
 import ChimeraEngine
@@ -778,6 +785,11 @@ public final class MiniChimeraView: NSView {
 
     private func suspendTransientState() {
         releaseTrackedInput()
+        // The view left the screen: it can no longer be the hovered view,
+        // and a cursor claim it still holds must not strand the
+        // not-allowed cursor.
+        pointerInside = false
+        restoreCursorOnExit()
         pendingMousePosition = nil
         pendingWheel = .zero
         lastFrameTime = nil
@@ -972,6 +984,9 @@ public final class MiniChimeraView: NSView {
 
     public override func mouseExited(with event: NSEvent) {
         enqueueCursorTransition(false)
+        // Leaving the view must not strand the not-allowed cursor: restore
+        // the arrow exactly when this view had applied it.
+        restoreCursorOnExit()
     }
 
     private func recordMouseButtonEvent(_ event: NSEvent) {
@@ -1106,6 +1121,7 @@ public final class MiniChimeraView: NSView {
     }
 
     private func enqueueCursorTransition(_ onScreen: Bool) {
+        pointerInside = onScreen
         if pendingCursorTransitions.last != onScreen {
             pendingCursorTransitions.append(onScreen)
         }
@@ -1179,6 +1195,72 @@ public final class MiniChimeraView: NSView {
         for key in keys {
             appendTransition(.key(key, false))
         }
+    }
+
+    // ---- native cursor mirroring ----
+
+    /// raylib's MouseCursor.MOUSE_CURSOR_NOT_ALLOWED (raylib.h = 10): the
+    /// only non-default cursor the shared UI ever requests, via
+    /// SetMouseCursor while the pointer sits on a dormant body-mix control.
+    private static let raylibCursorNotAllowed: Int32 = 10
+
+    /// The native cursor the owner has applied.
+    private enum AppliedCursor { case none, arrow, operationNotAllowed }
+
+    /// The process-wide owner of the native cursor: the view that last
+    /// applied it (weak, so a torn-down owner cannot linger), plus the
+    /// cursor it applied. Ownership is per process, not per view: exit
+    /// events can arrive after another view has already applied a cursor,
+    /// and a stale view restoring — or skipping work against — its own
+    /// memory would fight the new owner's cursor.
+    private static weak var cursorOwner: MiniChimeraView?
+    private static var ownedCursor: AppliedCursor = .none
+    /// True while the pointer is inside this view (AppKit tracking area).
+    /// Only a view containing the pointer may apply a cursor: with several
+    /// views visible, a background view would fight the hovered view's
+    /// request.
+    private var pointerInside = false
+
+    /// Map the frame's requested raylib cursor onto the native one:
+    /// .operationNotAllowed for MOUSE_CURSOR_NOT_ALLOWED, .arrow for
+    /// everything else (the request defaults to the arrow).
+    private static func nativeCursor(forRaylibCursor cursor: Int32) -> NSCursor {
+        cursor == Self.raylibCursorNotAllowed ? .operationNotAllowed : .arrow
+    }
+
+    /// Mirror the frame's requested raylib cursor — read back through
+    /// mcui_platform_mouse_cursor() right after mcui_frame, while this
+    /// view's CORE snapshot (which carries the cursor request) is live —
+    /// onto the native cursor. Only the view containing the pointer
+    /// applies anything, and every application claims the process-wide
+    /// ownership — even when it re-applies the exact value a stale owner
+    /// left behind. The set() is skipped only while this view still owns
+    /// the cursor with the same request, so a steady hovered frame is a
+    /// no-op while a takeover always re-applies.
+    private func applyRequestedCursor() {
+        guard pointerInside else { return }
+        let requested = mcui_platform_mouse_cursor()
+        let wanted: AppliedCursor =
+            requested == Self.raylibCursorNotAllowed ? .operationNotAllowed : .arrow
+        if Self.cursorOwner === self, Self.ownedCursor == wanted { return }
+        Self.nativeCursor(forRaylibCursor: requested).set()
+        Self.cursorOwner = self
+        Self.ownedCursor = wanted
+    }
+
+    /// The pointer left this view (or the view went away): undo this
+    /// view's cursor claim — but only if this view STILL owns the native
+    /// cursor. A stale owner's exit (another view applied since) must not
+    /// clear the newer owner's cursor. The arrow is pushed only when the
+    /// owned cursor is actually off the arrow (the not-allowed request);
+    /// an owned arrow is already showing, so ownership is just dropped.
+    private func restoreCursorOnExit() {
+        guard Self.cursorOwner === self else { return }
+        if Self.ownedCursor == .operationNotAllowed {
+            NSCursor.arrow.set()
+        }
+        Self.cursorOwner = nil
+        Self.ownedCursor = .none
     }
 
     // ---- per-view MCUI lifecycle ----
@@ -1273,6 +1355,9 @@ public final class MiniChimeraView: NSView {
 
         let dt = frameDelta()
         _ = mcui_frame(ui, dt)
+        // Mirror the frame's cursor request onto the native cursor while
+        // this view's CORE snapshot (carrying it) is still live.
+        applyRequestedCursor()
         mcui_platform_finish_frame() // SwapScreenBuffer (our swap) + PollInputEvents latch
 
         _ = mcui_core_state_export(coreSnapshot, coreSnapshotSize)
@@ -1360,6 +1445,9 @@ public final class MiniChimeraView: NSView {
         isTornDown = true
 
         stopFrameTimer()
+        // A view going away must not strand the not-allowed cursor.
+        pointerInside = false
+        restoreCursorOnExit()
         let observers = notificationObservers
         notificationObservers.removeAll()
         for observer in observers {

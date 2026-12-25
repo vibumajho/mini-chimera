@@ -141,7 +141,10 @@ public enum ChimeraAudioCommandKind: UInt32, Sendable {
 
     /// `value` = gender `0...1`, `auxiliary` = `Float(age).bitPattern`
     /// (age `0...1`). Applies both atomically through `chimera_set_body_mix`
-    /// and mirrors the accepted gender/age.
+    /// and mirrors the accepted gender/age. The body mix is fixed male:
+    /// producers normalize finite values to 0, so the command is always
+    /// an inert same-value write; the kind and its plumbing are kept for
+    /// a future morphing engine.
     case bodyMix = 1
 
     /// `address` = raw `Pronunciation` index. `auxiliary` bit 0 = emit the

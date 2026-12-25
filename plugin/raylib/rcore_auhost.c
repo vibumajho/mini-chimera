@@ -447,7 +447,8 @@ void SetMousePosition(int x, int y)
     CORE.Input.Mouse.previousPosition = CORE.Input.Mouse.currentPosition;
 }
 
-// Set mouse cursor (state only; the host draws the real cursor)
+// Set mouse cursor (state only; the host draws the real cursor — read the
+// request back through mcui_platform_mouse_cursor())
 void SetMouseCursor(int cursor)
 {
     CORE.Input.Mouse.cursor = cursor;
@@ -520,6 +521,15 @@ void PollInputEvents(void)
 int InitPlatform(void)
 {
     if (platform.swap == NULL) TRACELOG(LOG_WARNING, "AUHOST: no swap callback registered yet; frames will not present");
+
+    // Normalize the cursor seed: InitWindow leaves CORE.Input.Mouse.cursor
+    // at MOUSE_CURSOR_ARROW (rcore.c), but this backend's requested-cursor
+    // state starts UNSET — MOUSE_CURSOR_DEFAULT — until the UI's first
+    // SetMouseCursor request (the value mcui_platform_mouse_cursor()
+    // documents). Behaviorally identical either way: the host maps every
+    // non-NOT_ALLOWED value to the native arrow, and the UI pushes a
+    // request on its first frame regardless.
+    CORE.Input.Mouse.cursor = MOUSE_CURSOR_DEFAULT;
 
     // The host-reported viewport size (mcui_set_viewport) starts from the
     // InitWindow() arguments.
@@ -616,6 +626,17 @@ void mcui_platform_finish_frame(void)
 {
     SwapScreenBuffer();
     PollInputEvents();
+}
+
+// The currently requested raylib mouse cursor (MouseCursor; the last
+// SetMouseCursor value, MOUSE_CURSOR_DEFAULT before the first request).
+// Per-view state on purpose: the cursor lives in CORE.Input.Mouse.cursor
+// and rides each view's CoreData snapshot, so a host mirroring the request
+// onto the native cursor must read it while that view's snapshot is live
+// (right after its mcui_frame).
+int mcui_platform_mouse_cursor(void)
+{
+    return CORE.Input.Mouse.cursor;
 }
 
 //----------------------------------------------------------------------------------

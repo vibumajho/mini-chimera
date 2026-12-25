@@ -6,16 +6,13 @@
  *
  * Wiring (all over the imported MIT files' documented contracts):
  *   - the airway's physics topology is the generated shared male full-physics one
- *     (voice_male.h vm_setup, 44100 Hz, 46 nodes / 45 branches) for every body.
- *     apply_mix_reset (create and chimera_reset) reconstructs it, scaling only the
- *     glottis port with the body (port_len = 0.3·k, port_slit = 1.4·k, CHIMERA's
- *     functional relations; every other constant stays the male one); the body/mix
- *     changes morph in place instead (apply_mix_preserve): the tables, the anatomy's
- *     landmarks, the port scaling and the control's body scale and source pitch are
- *     re-derived while the audio state and any sounding phoneme continue;
- *   - the anatomy (ch_tract_t) is set up per body or per gender/age mix from
- *     voice_bodies.h's CH_BODIES (body-scaled geometry, male indices — they describe the
- *     shared topology), and ch_control_step drives it; ch_tract_targets feeds ch_block;
+ *     (voice_male.h vm_setup, 44100 Hz, 46 nodes / 45 branches) and the engine is fixed
+ *     to the adult male body: reset_voice (create and chimera_reset) reconstructs the
+ *     topology and re-lands it on the neutral shape; there is no body morphing — the
+ *     body/gender/age API stays for host compatibility but writes nothing (chimera.h);
+ *   - the anatomy (ch_tract_t) is set up from voice_bodies.h's male CH_BODIES row (male
+ *     geometry, male indices — they describe the shared topology), and ch_control_step
+ *     drives it; ch_tract_targets feeds ch_block;
  *   - ch_phoneme.c (extracted from ch_speech.c) turns one symbol into a live gestural
  *     hold on ch_control's score, released by stop or handed to a new phoneme
  *     mid-note by chimera_transition (the old tag ramps out; the outgoing
@@ -27,9 +24,9 @@
  *     VM_CTRL = 64 samples, as CHIMERA's).
  *
  * No IO, no host-clock access, no allocation outside chimera_create/chimera_destroy:
- * every working buffer (block staging, blend tables, the drawing tract, the head
- * profile) lives in the instance. All external values are guarded; a non-finite render
- * zeroes the caller's buffer and returns CHIMERA_ERR_NONFINITE (chimera_reset recovers).
+ * every working buffer (block staging, the drawing tract, the head profile) lives in
+ * the instance. All external values are guarded; a non-finite render zeroes the
+ * caller's buffer and returns CHIMERA_ERR_NONFINITE (chimera_reset recovers).
  */
 #include "chimera.h"
 
@@ -51,95 +48,37 @@ static const ch_source_t CH_SOURCE_DEFAULT = {110.0, 0.06, 8.0, 0.15, 0.5, 0.0, 
 
 /* (struct Chimera lives in chimera_internal.h, shared with the scenario tests) */
 
-/* ------------------------------------------------------------------ the mix --- */
+/* ---------------------------------------------------------------- the build --- */
 
-/* the mix's body weights: male, female, child (gender 0 male -> 1 female, age 0 adult -> 1 child) */
-static void mix_weights(const Chimera *c, double w[3])
-{
-    w[0] = (1.0 - c->gender) * (1.0 - c->age);
-    w[1] = c->gender * (1.0 - c->age);
-    w[2] = c->age;
-}
-
-/* the whole body the mix currently is (-1: a real blend) */
-static int whole_body(const Chimera *c)
-{
-    double w[3];
-    int b, nearest = 0;
-    mix_weights(c, w);
-    for (b = 1; b < 3; b++)
-        if (w[b] > w[nearest])
-            nearest = b;
-    return w[nearest] >= 1.0 - 1e-9 ? nearest : -1;
-}
-
-/* the mix-driven tables and geometry, shared by both paths below: the calibrated
- * tables (a whole body's statics, or the blend in instance storage) and the mix's
- * body scale, anatomy blends and default pitch */
-static void mix_tables(Chimera *c, double *scale, double *pharynx, double *tongue_r,
-                       double *lip_w, double *f0)
-{
-    const ch_body_t *B = CH_BODIES;
-    double w[3];
-    int whole = whole_body(c);
-
-    mix_weights(c, w);
-    if (whole >= 0) {
-        *scale = B[whole].scale;
-        *pharynx = B[whole].pharynx;
-        *tongue_r = B[whole].tongue_radius;
-        *lip_w = B[whole].lip_width;
-        *f0 = B[whole].f0;
-        c->tab = *ch_phoneme_tab(whole);
-    } else {
-        ch_real bw[3];
-        int b;
-        *scale = *pharynx = *tongue_r = *lip_w = *f0 = 0;
-        for (b = 0; b < 3; b++) {
-            *scale += w[b] * B[b].scale;
-            *pharynx += w[b] * B[b].pharynx;
-            *tongue_r += w[b] * B[b].tongue_radius;
-            *lip_w += w[b] * B[b].lip_width;
-            *f0 += w[b] * B[b].f0;
-            bw[b] = (ch_real)w[b];
-        }
-        ch_phoneme_blend(bw, c->phon_store, c->vow_store, &c->tab);
-    }
-}
+/* the engine's fixed body: the male row (voice_bodies.h), the only one it carries */
+#define CH_BODY (&CH_BODIES[0])
 
 /* the full rebuild (chimera_create and chimera_reset): the caller's source settings and
  * an explicit pitch survive, everything else starts fresh — the shared male topology is
  * reconstructed and re-landed on the neutral shape, the control and the phoneme state
  * are re-initialised and the audio state is zeroed, so nothing of a previous state
  * (a phoneme, a score, corrupted geometry) survives. */
-static void apply_mix_reset(Chimera *c)
+static void reset_voice(Chimera *c)
 {
-    double scale, pharynx, tongue_r, lip_w, f0;
     ch_source_t src = c->user_source;
 
-    mix_tables(c, &scale, &pharynx, &tongue_r, &lip_w, &f0);
+    c->tab = *ch_phoneme_tab(0);
     if (!c->pitch_explicit)
-        c->pitch = f0;
+        c->pitch = CH_BODY->f0;
 
     /* reconstruct the shared male full-physics topology on every reset (44100 Hz
      * nodes, branches, ports, gains and constants, voice_male.h): nothing of a previous
-     * state survives a body change or a reset, so corrupted geometry cannot accumulate */
+     * state survives a reset, so corrupted geometry cannot accumulate. The male body's
+     * scale is 1, so the topology's own glottis port (port_len 0.3, port_slit 1.4 —
+     * CHIMERA's functional relations at k = 1) is already the body's, and vm_setup's
+     * anatomy settings on the audio tract are already the male geometry. */
     vm_setup(&c->voice, &c->tract);
-    /* the approved body scaling of the glottis port (CHIMERA's functional relations,
-     * port_len = 0.3·k and port_slit = 1.4·k, k the body's scale); every other constant
-     * stays the shared male one */
-    c->voice.port_len[c->voice.glottis_port] = (ch_real)(0.3 * scale);
-    c->voice.port_slit[c->voice.glottis_port] = (ch_real)(1.4 * scale);
 
-    /* the anatomy: vm_setup left the male settings on the audio tract (its indices
-     * describe the shared topology); re-derive its landmarks with the blended geometry.
-     * The drawing tract gets its own full setup. */
-    ch_tract_init(&c->tract, (ch_real)scale, (ch_real)pharynx, (ch_real)tongue_r, (ch_real)lip_w);
-    body_tract_setup(&c->draw_tract, &CH_BODIES[0]);
-    ch_tract_init(&c->draw_tract, (ch_real)scale, (ch_real)pharynx, (ch_real)tongue_r, (ch_real)lip_w);
+    /* the drawing tract gets its own full setup (the audio tract's came with vm_setup) */
+    body_tract_setup(&c->draw_tract, CH_BODY);
     c->draw_tract.draw = 1;   /* only the drawing tract ever runs the draw work */
 
-    ch_control_init(&c->ctrl, CHIMERA_SAMPLE_RATE, VM_CTRL, (ch_real)scale);
+    ch_control_init(&c->ctrl, CHIMERA_SAMPLE_RATE, VM_CTRL, (ch_real)CH_BODY->scale);
     src.f0 = (ch_real)c->pitch;
     c->user_source = src;
     ch_control_set_source(&c->ctrl, &src);
@@ -185,48 +124,6 @@ static void apply_mix_reset(Chimera *c)
     c->step_left = 0;
 }
 
-/* the seamless morph (every body/gender/age/mix change while running): the tables, the
- * anatomy's landmarks, the glottis port scaling and the control's body scale and source
- * pitch are re-derived, but the shared topology is not rebuilt and no audio state is
- * reset — the network's pressures, branch flows, wall state and glottis phase, the
- * control's clock, score, articulator positions/velocities, gate and pitch glide, and
- * the live phoneme (its table rows re-pointed by IPA, its same-tag gestures re-targeted
- * to the new rows) all continue, so a sounding phoneme keeps sounding. The default
- * pitch follows the new mix; an explicit pitch is kept. */
-static void apply_mix_preserve(Chimera *c)
-{
-    double scale, pharynx, tongue_r, lip_w, f0;
-    ch_source_t src = c->user_source;
-
-    mix_tables(c, &scale, &pharynx, &tongue_r, &lip_w, &f0);
-    if (!c->pitch_explicit)
-        c->pitch = f0;
-
-    /* the glottis port follows the body's scale; the topology itself is unchanged, so
-     * its pressures, flows and wall state survive untouched */
-    c->voice.port_len[c->voice.glottis_port] = (ch_real)(0.3 * scale);
-    c->voice.port_slit[c->voice.glottis_port] = (ch_real)(1.4 * scale);
-
-    /* the anatomy's landmarks re-derive at the blended geometry (its airway facts are
-     * the shared male ones, already in place); the drawing tract gets its own setup.
-     * The audio tract's current areas glide to the new shape through ch_block. */
-    ch_tract_init(&c->tract, (ch_real)scale, (ch_real)pharynx, (ch_real)tongue_r, (ch_real)lip_w);
-    body_tract_setup(&c->draw_tract, &CH_BODIES[0]);
-    ch_tract_init(&c->draw_tract, (ch_real)scale, (ch_real)pharynx, (ch_real)tongue_r, (ch_real)lip_w);
-    c->draw_tract.draw = 1;   /* only the drawing tract ever runs the draw work */
-
-    /* the control keeps its clock, score, articulators, gate and pitch glide; only the
-     * body scale and the (possibly re-defaulted) source pitch change */
-    c->ctrl.k = (ch_real)scale;
-    src.f0 = (ch_real)c->pitch;
-    c->user_source = src;
-    ch_control_set_source(&c->ctrl, &src);
-
-    /* the live phoneme follows the new tables (a sounding phoneme keeps sounding; a
-     * release tail's rows re-point too) */
-    ch_phoneme_retarget(&c->phon, &c->ctrl, &c->tab);
-}
-
 /* --------------------------------------------------------------- lifecycle --- */
 
 Chimera *chimera_create(void)
@@ -235,11 +132,9 @@ Chimera *chimera_create(void)
     if (!c)
         return NULL;
     c->user_source = CH_SOURCE_DEFAULT;
-    c->gender = 0.0;
-    c->age = 0.0;
     c->pitch_explicit = 0;
     c->pitch = CH_BODIES[0].f0;
-    apply_mix_reset(c);   /* (re)builds the shared male topology and everything the mix drives */
+    reset_voice(c);   /* (re)builds the shared male topology on the fixed male body */
     return c;
 }
 
@@ -252,73 +147,46 @@ void chimera_reset(Chimera *c)
 {
     if (!c)
         return;
-    apply_mix_reset(c);   /* neutral articulation, closed gate, fresh clocks and PRNGs */
+    reset_voice(c);   /* neutral articulation, closed gate, fresh clocks and PRNGs */
 }
 
 /* -------------------------------------------------------------------- body --- */
 
+/* The engine is fixed to the adult male body (chimera.h's contract): the body/gender/age
+ * API below stays for host compatibility, validates its inputs exactly as before, and
+ * changes nothing — there is no body morphing and no blend state to write. A future
+ * engine with real structures re-arms these paths (the per-body tables and the dormant
+ * ch_phoneme_retarget are kept for it). */
+
 int chimera_set_body(Chimera *c, ChimeraBody body)
 {
-    double gender = 0.0, age = 0.0;
     if (!c)
         return CHIMERA_ERR_INVALID;
     switch (body) {
     case CHIMERA_BODY_MALE:
-        gender = 0.0;
-        age = 0.0;
-        break;
-    case CHIMERA_BODY_FEMALE:
-        gender = 1.0;
-        age = 0.0;
-        break;
-    case CHIMERA_BODY_CHILD:
-        gender = 0.0;
-        age = 1.0;
-        break;
+        return CHIMERA_OK;   /* the fixed body: already it, nothing to change */
     case CHIMERA_BODY_BLENDED:
-        gender = c->gender;   /* keep the current gender/age mix */
-        age = c->age;
-        break;
+        return CHIMERA_OK;   /* accepted for compatibility: reads as the fixed male */
+    case CHIMERA_BODY_FEMALE:
+    case CHIMERA_BODY_CHILD:
     default:
-        return CHIMERA_ERR_INVALID;
+        return CHIMERA_ERR_INVALID;   /* no such body in this engine */
     }
-    if (gender == c->gender && age == c->age)
-        return CHIMERA_OK;   /* a same-value write: nothing to morph */
-    c->gender = gender;
-    c->age = age;
-    apply_mix_preserve(c);
-    return CHIMERA_OK;
 }
 
 ChimeraBody chimera_get_body(const Chimera *c)
 {
-    int whole;
-    if (!c)
-        return CHIMERA_BODY_MALE;
-    whole = whole_body(c);
-    return whole >= 0 ? (ChimeraBody)whole : CHIMERA_BODY_BLENDED;
+    (void)c;   /* the fixed male, a valid instance or NULL alike */
+    return CHIMERA_BODY_MALE;
 }
 
-/* the two mix controls together, one morph (chimera_set_parameter(GENDER/AGE) twice
- * would morph twice); NULL/non-finite rejected before anything changes; a same-value
- * write is a no-op */
+/* both blend controls together: NULL/non-finite rejected exactly as before; finite
+ * values keep the old accept-and-clamp contract (the input contract is unchanged) and
+ * then write nothing — the fixed male reads gender 0, age 0 whatever was written */
 int chimera_set_body_mix(Chimera *c, float gender, float age)
 {
     if (!c || !isfinite(gender) || !isfinite(age))
         return CHIMERA_ERR_INVALID;
-    if (gender < 0.0f)
-        gender = 0.0f;
-    else if (gender > 1.0f)
-        gender = 1.0f;
-    if (age < 0.0f)
-        age = 0.0f;
-    else if (age > 1.0f)
-        age = 1.0f;
-    if ((double)gender == c->gender && (double)age == c->age)
-        return CHIMERA_OK;   /* a same-value write: nothing to morph */
-    c->gender = (double)gender;
-    c->age = (double)age;
-    apply_mix_preserve(c);
     return CHIMERA_OK;
 }
 
@@ -345,8 +213,8 @@ float chimera_get_pitch(const Chimera *c)
 
 int chimera_phoneme_valid(const char *sym)
 {
-    /* a throwaway resolve against a static whole-body table: validity does not depend on
-     * the instance's blend (the same inventory in each body) */
+    /* a throwaway resolve against the static male tables: validity does not depend on
+     * the instance (one body, one inventory) */
     ch_phoneme_ref_t ref;
     return ch_phoneme_resolve(ch_phoneme_tab(0), sym, &ref) ? 1 : 0;
 }
@@ -706,8 +574,8 @@ static int phoneme_info_of(const ch_phoneme_ref_t *ref, ChimeraPhonemeInfo *out)
 
 int chimera_phoneme_info(const char *symbol, ChimeraPhonemeInfo *out)
 {
-    /* a throwaway resolve against a static whole-body table, as chimera_phoneme_valid:
-     * the metadata does not depend on the instance's blend (the same inventory in each) */
+    /* a throwaway resolve against the static male tables, as chimera_phoneme_valid:
+     * the metadata does not depend on the instance (one body, one inventory) */
     ch_phoneme_ref_t ref;
     if (!symbol || !out)
         return CHIMERA_ERR_INVALID;
@@ -804,7 +672,8 @@ typedef struct {
 /* Ranges and defaults: the sources from ch_control.c's DEFAULT_SOURCE (glide's floor is
  * the control's own mx(R(0.002), glide)); the articulators from ch_control.c's
  * SPEC_MIN/SPEC_MAX and CH_NEUTRAL, the tip's from its rest formula (rest_tip_default
- * below). Gender/age are this engine's blend controls. */
+ * below). Gender/age are this engine's compatibility-only blend controls (fixed male:
+ * read 0, written nowhere), their metadata kept for interface stability. */
 static const param_meta_t PARAM_META[CHIMERA_PARAM_COUNT] = {
     {"gender", "", 0.0f, 1.0f, 0.0f},
     {"age", "", 0.0f, 1.0f, 0.0f},
@@ -892,12 +761,11 @@ float chimera_get_parameter(const Chimera *c, ChimeraParameter p)
 {
     if (!c || !param_ok((int)p))
         return 0.0f;
-    if (p == CHIMERA_PARAM_GENDER)
-        return (float)c->gender;
-    if (p == CHIMERA_PARAM_AGE)
-        return (float)c->age;
+    if (p == CHIMERA_PARAM_GENDER || p == CHIMERA_PARAM_AGE)
+        return 0.0f;   /* the fixed male: no blend state exists */
     if (p < CHIMERA_PARAM_JAW) {
-        /* the sources, in DEFAULT_SOURCE order after the two mix controls */
+        /* the sources, in DEFAULT_SOURCE order (after the metadata-only gender/age
+         * slots the enum keeps for interface stability) */
         const ch_real *const F[] = {
             &c->user_source.glide, &c->user_source.pressure, &c->user_source.breathiness, &c->user_source.tension,
             &c->user_source.fry, &c->user_source.roughness, &c->user_source.vibrato_depth, &c->user_source.vibrato_rate,
@@ -917,18 +785,10 @@ int chimera_set_parameter(Chimera *c, ChimeraParameter p, float value)
         value = mn;
     else if (value > mx)
         value = mx;
-    if (p == CHIMERA_PARAM_GENDER) {
-        if ((double)value == c->gender)
-            return CHIMERA_OK;   /* a same-value write: nothing to morph */
-        c->gender = (double)value;
-        apply_mix_preserve(c);
-        return CHIMERA_OK;
-    }
-    if (p == CHIMERA_PARAM_AGE) {
-        if ((double)value == c->age)
-            return CHIMERA_OK;   /* a same-value write: nothing to morph */
-        c->age = (double)value;
-        apply_mix_preserve(c);
+    if (p == CHIMERA_PARAM_GENDER || p == CHIMERA_PARAM_AGE) {
+        /* the blend controls are compatibility-only in the fixed-male engine: validated
+         * and clamped exactly as every parameter (above), then written nowhere — the
+         * getters read 0 (the male) whatever was set */
         return CHIMERA_OK;
     }
     if (p < CHIMERA_PARAM_JAW) {

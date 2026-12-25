@@ -51,21 +51,24 @@ final class OptimisticMirrorTests: XCTestCase {
         XCTAssertTrue(engine.enqueueBodyMix(gender: 0.7, age: 0.3))
         XCTAssertTrue(engine.enqueueManualPitch(hz: 233))
 
-        // All mirrored immediately, before any allocation or render.
+        // All mirrored immediately, before any allocation or render. The
+        // body mix normalizes to the fixed-male zeros.
         XCTAssertEqual(engine.mirroredSlot(CHIMERA_PARAM_JAW.rawValue), 1.5)
-        XCTAssertEqual(engine.mirroredSlot(0), 0.7)
-        XCTAssertEqual(engine.mirroredSlot(1), 0.3)
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
         XCTAssertEqual(engine.mirroredSlot(ChimeraAudioMirrorSlot.pitch), 233)
         let scheduled = engine.mirroredSelection()
         XCTAssertEqual(scheduled.phonemeIndex, UInt32(Pronunciation.iy.rawValue))
         XCTAssertEqual(scheduled.generation, 1)
 
         // The first allocation restores the patch into the fresh engine
-        // instead of overwriting the mirror with engine defaults.
+        // instead of overwriting the mirror with engine defaults; the
+        // body slots restore as the fixed-male 0 the fresh instance
+        // already holds.
         XCTAssertTrue(engine.allocateRenderResources(sampleRate: 44100, maximumFrames: 512))
         XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_JAW), 1.5)
-        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0.7)
-        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0.3)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0)
         XCTAssertEqual(engine.selected, .iy, "the pending selection became the engine state")
         XCTAssertEqual(engine.manualPitch, 233)
         // The mirror still shows the same accepted targets, untouched.
@@ -177,18 +180,51 @@ final class OptimisticMirrorTests: XCTestCase {
         XCTAssertEqual(after.generation, selectionBefore.generation)
 
         // Out-of-range finite values are accepted but clamped to the
-        // static ranges, and the clamp is what the mirror shows.
+        // static ranges, and the clamp is what the mirror shows — except
+        // the body mix, which normalizes every finite value to 0.
         let jawRange = range(of: CHIMERA_PARAM_JAW)
         XCTAssertTrue(engine.enqueueParameter(CHIMERA_PARAM_JAW, value: 99))
         XCTAssertEqual(engine.mirroredSlot(CHIMERA_PARAM_JAW.rawValue), jawRange.upperBound)
         XCTAssertTrue(engine.enqueueParameter(CHIMERA_PARAM_JAW, value: -99))
         XCTAssertEqual(engine.mirroredSlot(CHIMERA_PARAM_JAW.rawValue), jawRange.lowerBound)
         XCTAssertTrue(engine.enqueueBodyMix(gender: 2.0, age: -1.0))
-        XCTAssertEqual(engine.mirroredSlot(0), 1)
-        XCTAssertEqual(engine.mirroredSlot(1), 0)
+        XCTAssertEqual(engine.mirroredSlot(0), 0, "the out-of-range gender normalizes to 0")
+        XCTAssertEqual(engine.mirroredSlot(1), 0, "the out-of-range age normalizes to 0")
         XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.masterGain,
                                                    value: -5, offsetSampleFrame: 0))
         XCTAssertEqual(engine.mirroredSlot(ChimeraAudioMirrorSlot.gain), 0)
+    }
+
+    /// Fixed male: every producer path normalizes finite GENDER/AGE
+    /// values to 0 — immediate writes, the atomic body-mix command,
+    /// scheduled immediate events and scheduled ramps — and the mirror
+    /// shows the normalized target the moment each producer accepts it.
+    /// The render then lands the same zeros on the engine.
+    func testBodyMixValuesNormalizeToZeroOnEveryProducerPath() {
+        let engine = ChimeraRenderEngine()
+        XCTAssertTrue(engine.enqueueParameter(CHIMERA_PARAM_GENDER, value: 0.7))
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
+        XCTAssertTrue(engine.enqueueParameter(CHIMERA_PARAM_AGE, value: 0.9))
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
+        XCTAssertTrue(engine.scheduleParameterEvent(address: AUParameterAddress(CHIMERA_PARAM_GENDER.rawValue),
+                                                   value: 1.0, offsetSampleFrame: 0))
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
+
+        // A ramp's endpoints normalize before queueing (so the whole ramp
+        // is a constant-0 line); a ramp is a moving target, so the mirror
+        // only moves at render time — to the same 0.
+        XCTAssertTrue(engine.scheduleRampEvent(address: AUParameterAddress(CHIMERA_PARAM_AGE.rawValue),
+                                              startValue: 0.2, endValue: 0.8,
+                                              durationInFrames: 128, offsetSampleFrame: 0))
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
+
+        XCTAssertTrue(engine.allocateRenderResources(sampleRate: 44100, maximumFrames: 512))
+        var time: AUEventSampleTime = 0
+        _ = Driver.render(engine, frames: 512, timestamp: &time)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0)
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
     }
 
     /// The pronunciation address accepts every exact raw catalog index

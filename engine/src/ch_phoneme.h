@@ -2,9 +2,9 @@
  * Copyright (c) 2026 mini-chimera-nrpn-poc contributors
  *
  * Phoneme-level layer extracted from fm-1-chimera-vocal's engine/ch_speech.c (MIT; see
- * engine/NOTICE.md): the calibrated per-body phoneme/vowel tables and their blending,
- * single-symbol ARPAbet/IPA resolution, diphthong expansion, and the gesture atoms the
- * planner builds (oral constriction, phonation, breath).
+ * engine/NOTICE.md): the calibrated phoneme/vowel tables (the adult male's — the engine is
+ * fixed to that body), single-symbol ARPAbet/IPA resolution, diphthong expansion, and the
+ * gesture atoms the planner builds (oral constriction, phonation, breath).
  *
  * PORT SCOPE: ch_speech.c's text/G2P, CMUdict, Klatt durations, word/syllable/utterance
  * and song planning are intentionally NOT imported (no words, songs or scheduling in
@@ -22,8 +22,8 @@
  *     hold cannot overflow the gestural score.
  *
  * The mutable table pointers and the static spare gesture of ch_speech.c are gone: the
- * tables are passed explicitly (a blend lives in the caller's own storage) and every
- * gesture is built on the stack, so instances are independent. */
+ * tables are passed explicitly and every gesture is built on the stack, so instances are
+ * independent. */
 #ifndef CH_PHONEME_H
 #define CH_PHONEME_H
 
@@ -68,16 +68,9 @@ typedef struct {
     int n_vow;
 } ch_phon_tab_t;
 
-/* the whole-body tables, body 0 male, 1 female, 2 child (voice_bodies.h's CH_BODIES order) */
+/* the calibrated tables (the adult male's, the engine's fixed body; `body` is the future
+ * real structures' selection slot — no other body exists, so every value reads these) */
 const ch_phon_tab_t *ch_phoneme_tab(int body);
-
-/* Blend the three bodies' tables into caller storage (ch_speech.c's ch_speech_blend /
- * ArticPatch::blend: each target the weighted mean of the bodies that have one; a body
- * without a target leaves it to the others). w[] are the male/female/child weights (they
- * should sum to 1). out_phon/out_vow must hold CH_PHON_N / CH_VOW_N entries; tab_out is
- * filled to read them. Returns 0, or -1 on a NULL/invalid request. */
-int ch_phoneme_blend(const ch_real w[3], ch_phon_t *out_phon, ch_vowel_t *out_vow,
-                     ch_phon_tab_t *tab_out);
 
 /* one resolved symbol */
 typedef struct {
@@ -116,10 +109,9 @@ typedef struct {
                               * play: cleared at every lifecycle break (ch_phoneme_start,
                               * a tap's expiry in ch_phoneme_tick, a dead-tap handover,
                               * ch_phoneme_stop) and by ch_phoneme_init's memset reset;
-                              * ch_phoneme_retarget (a body morph) leaves it alone so
-                              * a continuous morph keeps the context. */
+                              * ch_phoneme_retarget (a table re-point) leaves it alone. */
     ch_real trill_next;      /* the next trill burst's start */
-    const ch_phon_tab_t *tab;/* the tables it started from (the engine's current body mix) */
+    const ch_phon_tab_t *tab;/* the tables it started from (the engine's fixed male set) */
     const ch_phon_t *def;    /* borrowed from the tables (they outlive the state) */
     const ch_vowel_t *vow, *vow2;
 } ch_phoneme_state_t;
@@ -164,7 +156,9 @@ int ch_phoneme_started(const ch_phoneme_state_t *st, ch_real now);
  * tap's continuous-play history (the sounding chain broke at the expiry; the
  * dead-tap handover re-clears it as a backstop). */
 void ch_phoneme_tick(ch_phoneme_state_t *st, ch_control_t *c, ch_real now);
-/* A body/mix change: re-point the live phoneme's table rows at the same IPA rows of
+/* A table re-point — dormant in the fixed-male engine (no caller changes the tables
+ * today; kept as reusable support for the future real structures): re-point the live
+ * phoneme's table rows at the same IPA rows of
  * `tab` — def, a diphthong's both vowel parts, consonants — without touching
  * tag/hold_end/trill_next/active/sustainable or any gesture timing. A stopped
  * phoneme's release-tail state re-points too (this does not require active==1). An
@@ -175,8 +169,7 @@ void ch_phoneme_tick(ch_phoneme_state_t *st, ch_control_t *c, ch_real now);
  * (breath/abduction/closure/f0/vibrato), the alveolars' fronted tongue-body constants,
  * the nasal's velum posture and the trill's neutral open halves keep their meaning,
  * and the score is neither cleared nor rebuilt — future ticks/extensions read the new
- * rows. 0, or -1 with the state untouched when a row is missing from `tab` (the bodies
- * share one inventory, so this cannot happen in practice). */
+ * rows. 0, or -1 with the state untouched when a row is missing from `tab`. */
 int ch_phoneme_retarget(ch_phoneme_state_t *st, ch_control_t *c, const ch_phon_tab_t *tab);
 
 #endif /* CH_PHONEME_H */

@@ -39,15 +39,16 @@ notice is self-contained: it records everything third-party in this folder.
 | `src/ch_control.c`                 | `engine/ch_control.c`              | none                 |
 | `src/ch_profile.h`                 | `engine/ch_profile.h`              | none                 |
 | `src/ch_profile.c`                 | `engine/ch_profile.c`              | none                 |
-| `src/ch_phon_data.h`               | `engine/ch_phon_data.h`            | none                 |
+| `src/ch_phon_data.h`               | `engine/ch_phon_data.h`            | modified (male only) |
 | `src/voice_male.h`                 | `app/dsp/voice_male.h`             | none (renamed)       |
-| `src/voice_bodies.h`               | `app/dsp/voice_bodies.h`           | none (renamed)       |
+| `src/voice_bodies.h`               | `app/dsp/voice_bodies.h`           | modified (male only) |
 
 `ch_phon_data.h` is generated from CHIMERA's calibrated phoneme/vowel data
-(`lab phonemes`) and carries “do not edit”; it is imported unmodified.
-`voice_male.h`/`voice_bodies.h` are generated headers (`lab/tools/gen_voice_header.py`,
-`lab/tools/gen_bodies_header.py`) and are imported unmodified, only renamed into
-`engine/src/`.
+(`lab phonemes`). This copy retains only the adult-male tables; the pseudo female/child
+alternatives and three-body array mappings were removed.
+`voice_male.h` is a generated header (`lab/tools/gen_voice_header.py`), imported unmodified
+and renamed into `engine/src/`. `voice_bodies.h` (`lab/tools/gen_bodies_header.py`) was
+similarly renamed and then reduced to the adult-male body and its setup helper.
 
 `engine/ch_speech.c`/`ch_speech.h` are MIT but were **not** imported whole: only their
 phoneme-level parts (the table types, the calibrated tables' access, ARPAbet/IPA
@@ -87,17 +88,12 @@ Everything else in `src/` (`chimera.c`, `ch_phoneme.h/.c`, `chimera_internal.h`)
 `include/chimera.h` is this repository's own code, MIT licensed, and is a new
 wrapper/adaptation over the imported files; `src/ch_phoneme.c` additionally carries
 extracted, cited portions of the upstream `engine/ch_speech.c` (same MIT license and
-authors as above). On top of the imported files, this port's body-change paths scale
-only the glottis port with the body (`port_len = 0.3·k`, `port_slit = 1.4·k`,
-CHIMERA's functional relations); every other network constant stays the shared male
-one. `apply_mix_reset` (chimera_create and `chimera_reset`) reconstructs the shared
-male full-physics topology and re-lands it on the neutral shape; the body/mix change
-paths (`apply_mix_preserve`) morph in place instead — the calibrated tables, the
-anatomy's landmarks, the glottis port scaling and the control's body scale and source
-pitch are re-derived while the network's pressures/flows/wall state and glottis phase,
-the control's clock/score/articulators/gate/pitch glide and the live phoneme (its
-table rows re-pointed by IPA via `ch_phoneme_retarget`) all continue, so a sounding
-phoneme never stops on a body change and a same-value write changes nothing.
+authors as above). The current wrapper is fixed to the imported adult-male anatomy,
+calibrated tables, full-physics topology, and speaking pitch. The former body-mix paths
+used pseudo female/child alternatives around that same male topology; those alternatives
+and their blending code were removed. Public body/gender/age symbols remain only as
+fixed-Male compatibility plumbing for future genuine structures. Create/reset reconstructs
+the male full-physics topology and re-lands it on the neutral shape.
 
 One further port-level addition to the live-hold model: `chimera_transition` /
 `ch_phoneme_transition` hand a sounding phoneme over to a new one mid-note with
@@ -120,8 +116,8 @@ as on stop. That one-bit "previous phoneme" history is
 only the immediate-neighbour fallback of FM-1's live path — not the original
 planner's broader word/onset/stress logic — and exists only within continuous play:
 it is cleared by start, stop, a tap's expiry during rendering, a handover from an
-already-finished tap (which hands over with no release behaviour) and by reset, and a
-body morph leaves it alone.
+already-finished tap (which hands over with no release behaviour) and by reset. Inert
+fixed-Male body writes leave it alone as well.
 CHIMERA's planner (and this port's `chimera_start`, which stops and releases the
 previous phoneme) has no equivalent for the mid-note handover itself; this is new
 code, not an upstream behaviour.

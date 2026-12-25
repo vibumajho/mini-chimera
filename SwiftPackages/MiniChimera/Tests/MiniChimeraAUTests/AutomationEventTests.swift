@@ -504,7 +504,7 @@ final class AutomationEventTests: XCTestCase {
 
     // MARK: uiSetBodyMix
 
-    func testUiSetBodyMixEmitsValueEventsOnlyForChangedSides() throws {
+    func testUiSetBodyMixIsInertWhileTheBodyMixIsFixed() throws {
         let gender = AudioUnitParameterID(CHIMERA_PARAM_GENDER.rawValue)
         let age = AudioUnitParameterID(CHIMERA_PARAM_AGE.rawValue)
         let witness = AudioUnitParameterID(CHIMERA_PARAM_GLIDE.rawValue)
@@ -522,68 +522,20 @@ final class AutomationEventTests: XCTestCase {
         XCTAssertEqual(try box.getParameter(gender), defaultGender)
         XCTAssertEqual(try box.getParameter(age), defaultAge)
 
-        // Re-sending the current mix: both sides clamp to their current
-        // values, so not a single event is emitted.
+        // The body mix is fixed male: every finite write — the same mix,
+        // extreme in-range values, or values that used to clamp —
+        // normalizes to the fixed-male 0/0 the engine already holds, the
+        // mirrors never move, and not a single host event is emitted
+        // (no value event, no gesture edge, nothing for the witness).
         box.component.uiSetBodyMix(defaultGender, defaultAge)
+        box.component.uiSetBodyMix(genderDefinition.maxValue, ageDefinition.maxValue)
+        box.component.uiSetBodyMix(5.0, -3.0)
         pumpMainRunloop(duration: 0.2)
-        XCTAssertEqual(recorder.snapshot.count, 0, "an unchanged mix emits nothing")
-
-        // Gender moves alone: exactly one value event, for gender.
-        let female = genderDefinition.maxValue
-        box.component.uiSetBodyMix(female, defaultAge)
-        XCTAssertTrue(pumpMainRunloop(until: { recorder.snapshot.count == 1 }))
-        assertEvent(recorder.events(parameterID: gender).first!,
-                    type: parameterValueChangeEvent, parameter: gender,
-                    instance: box.instance, value: female)
-        XCTAssertEqual(recorder.events(parameterID: age).count, 0, "age did not move")
-
-        // Age moves alone: exactly one value event, for age.
-        let child = ageDefinition.maxValue
-        box.component.uiSetBodyMix(female, child)
-        XCTAssertTrue(pumpMainRunloop(until: { recorder.snapshot.count == 2 }))
-        assertEvent(recorder.events(parameterID: age).first!,
-                    type: parameterValueChangeEvent, parameter: age,
-                    instance: box.instance, value: child)
-
-        // Both move: two value events, gender first, then age.
-        let male = genderDefinition.minValue
-        let adult = ageDefinition.minValue
-        box.component.uiSetBodyMix(male, adult)
-        XCTAssertTrue(pumpMainRunloop(until: { recorder.snapshot.count == 4 }))
-        let both = recorder.snapshot.suffix(2)
-        XCTAssertEqual(both.first?.parameterID, gender, "gender is notified first")
-        XCTAssertEqual(both.last?.parameterID, age, "age follows")
-        for event in both {
-            assertEvent(event, type: parameterValueChangeEvent,
-                        parameter: event.parameterID, instance: box.instance,
-                        value: event.parameterID == gender ? male : adult)
-        }
-
-        // Clamping: gender 5 clamps to 1 — a real change from male (0),
-        // so gender emits once with the clamped value; age (already
-        // adult) emits nothing (its two moves were its own two steps
-        // above).
-        box.component.uiSetBodyMix(5.0, adult)
-        XCTAssertTrue(pumpMainRunloop(until: { recorder.snapshot.count == 5 }))
-        let clampedEvent = recorder.events(parameterID: gender).last!
-        assertEvent(clampedEvent, type: parameterValueChangeEvent, parameter: gender,
-                    instance: box.instance, value: genderDefinition.maxValue)
-        XCTAssertEqual(recorder.events(parameterID: age).count, 2,
-                       "the clamped mix moved no age side")
-
-        // Re-sending the same clamped mix changes nothing after
-        // clamping: no event at all.
-        box.component.uiSetBodyMix(5.0, adult)
-        pumpMainRunloop(duration: 0.2)
-        XCTAssertEqual(recorder.snapshot.count, 5, "an unchanged-after-clamping mix emits nothing")
-
-        // The body-mix path emits value events only — never a gesture
-        // edge (gestures belong to uiParameterGesture), and never an
-        // event for an unrelated parameter.
-        XCTAssertTrue(recorder.snapshot.allSatisfy { $0.eventType == parameterValueChangeEvent },
-                      "body mix emits value events only")
-        XCTAssertTrue(recorder.events(parameterID: witness).isEmpty,
-                      "no event for an unrelated parameter")
+        XCTAssertEqual(recorder.snapshot.count, 0, "an inert body-mix write emits nothing")
+        XCTAssertEqual(try box.getParameter(gender), defaultGender,
+                       "the mirror holds the fixed-male 0")
+        XCTAssertEqual(try box.getParameter(age), defaultAge,
+                       "the mirror holds the fixed-male 0")
     }
 
     // MARK: uiSelectPhoneme

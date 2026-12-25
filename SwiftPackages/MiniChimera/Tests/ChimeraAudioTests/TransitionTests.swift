@@ -6,7 +6,8 @@
  * at the event's sample offset. Pitch, amplitude, note identity, preview
  * state and the started state are preserved, the audio stays continuous
  * and finite, and `VoiceState.soundingPhoneme` follows the NEW phoneme,
- * so a subsequent body morph retargets it. While silent a selection keeps
+ * which a subsequent inert body write leaves sounding (the body mix is
+ * fixed male). While silent a selection keeps
  * arming the next voice start (the engine is never transitioned there),
  * and a same-value selection is a pure no-op. Every source transitions —
  * incoming NRPN, host parameter events, pronunciation ramps' ends and the
@@ -269,28 +270,33 @@ final class TransitionTests: XCTestCase {
         XCTAssertEqual(engine.amplitude, 100.0 / 127.0, accuracy: 1e-6)
     }
 
-    // MARK: subsequent body morph retargets the new phoneme
+    // MARK: inert body write after a mid-note transition
 
-    func testSubsequentBodyMorphRetargetsTheTransitionedPhoneme() {
+    func testTransitionedPhonemeKeepsSoundingThroughAnInertBodyMixWrite() {
         _ = render(midiAt: [noteOn(62)])
         _ = render(frames: 2048)
         XCTAssertEqual(engine.voice.soundingPhoneme, .aa)
 
-        // Transition mid-note, then change the body mix: the morph must
-        // follow the NEW phoneme, not the one the note started with.
+        // Transition mid-note: the voice co-articulates to the NEW
+        // phoneme in place.
         _ = render(midiAt: nrpn(.iy), frames: 256)
         XCTAssertEqual(engine.voice.soundingPhoneme, .iy)
 
+        // The body mix is fixed male: the atomic write normalizes to the
+        // fixed-male zeros, changes nothing on the engine, and the
+        // transitioned phoneme keeps sounding undisturbed.
         XCTAssertTrue(engine.enqueueBodyMix(gender: 0.8, age: 0.4))
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
         let during = render(frames: 1024)
-        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0.8)
-        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0.4)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0)
         XCTAssertTrue(engine.mirroredSelection().isStarted)
         XCTAssertEqual(engine.voice.soundingPhoneme, .iy,
-                       "the body morph retargets the NEW phoneme")
+                       "the transitioned phoneme keeps sounding through the inert write")
         XCTAssertEqual(engine.voice.audibleIdentity, VoiceState.identity(channel: 0, note: 62))
         XCTAssertEqual(enginePitch, Float(Fixture.noteHz(62)), accuracy: 0.01,
-                       "the note pitch survives the morph")
+                       "the note pitch survives the inert write")
         XCTAssertTrue(Signal.allFinite(during))
         let after = render(frames: 4096)
         XCTAssertTrue(Signal.allFinite(after))

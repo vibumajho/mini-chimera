@@ -47,7 +47,7 @@ Context exists only in an unbroken chain of live engine transitions:
 | `chimera_stop` | Ends the chain with the pre-existing full note-off release and clears history. |
 | Tap expiry | Ends continuous history at the expiry tick. A later dead-tap handover is also treated as a lifecycle break. |
 | `chimera_reset` | Clears the complete engine state, including history. |
-| Body or mix morph | Preserves the chain and its context; it is not a discontinuity. |
+| Fixed-Male body or mix write | Has no effect on the engine, so it preserves the chain and its context. |
 | Invalid symbol | Changes nothing, including history. |
 
 The engine does not inspect wall-clock gaps or transport positions. A caller must use a
@@ -59,7 +59,7 @@ tracking was added.
 
 An outgoing stop or affricate releases under its **old gesture tag**, after the old tag is
 released and before the new phoneme is installed. This preserves tag arithmetic, release
-tails, hold extension, body retargeting, and the continuous audio state.
+tails, hold extension, and the continuous audio state.
 
 | Outgoing phoneme | Incoming context | Boundary behavior |
 | --- | --- | --- |
@@ -81,8 +81,8 @@ the current one in the live chain was IPA `s`. Each live transition reads the ol
 the outgoing release, then derives the next value from the outgoing phoneme.
 
 There are no previous-phoneme pointers, vowel caches, deep cluster histories, timestamps,
-or transport snapshots. Consequently body morphing needs no history-row retargeting, and
-lifecycle clearing cannot leave stale borrowed rows behind.
+or transport snapshots. Consequently lifecycle clearing cannot leave stale borrowed rows
+behind.
 
 ### Timing and coarticulation
 
@@ -105,7 +105,7 @@ the engine's behavior is defined for each direct transition it actually receives
 - Reproduction and regression scenarios: `phoneme_sequencing` in
   [`test_engine.c`](../engine/tests/test_engine.c). The scenario checks gesture ownership and
   timing for stop/vowel, `/s/` suppression, stop/stop, affricate/vowel and affricate/closure,
-  invalid input, fresh starts, body morphs, tap expiry, and bounded rapid chains.
+  invalid input, fresh starts, inert fixed-Male body writes, tap expiry, and bounded rapid chains.
 
 Subjective listening and interactive DAW transport tests are separate validation activities;
 they are not claimed by the gesture-level and render-level checks.

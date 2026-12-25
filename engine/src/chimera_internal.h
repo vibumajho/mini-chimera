@@ -23,16 +23,13 @@ struct Chimera {
     ch_block_t blk;
     ch_real area_t[CH_MAXN], amin_t[CH_MAXN], dx_t[CH_MAXN], port_t[CH_MAXB];
 
-    /* the body mix and pitch */
-    double gender, age;       /* 0 male/adult .. 1 female/child */
-    double pitch;             /* the effective pitch (explicit, or the body's default) */
+    /* the pitch */
+    double pitch;             /* the effective pitch (explicit, or the male body's default) */
     int pitch_explicit;
     ch_source_t user_source;  /* the caller's source settings (f0 rides with pitch) */
 
-    /* the calibrated tables: a whole body's statics, or the blend's instance storage */
+    /* the calibrated tables (the fixed male body's set, passed to the phoneme layer) */
     ch_phon_tab_t tab;
-    ch_phon_t phon_store[CH_PHON_N];
-    ch_vowel_t vow_store[CH_VOW_N];
 
     /* the live phoneme */
     ch_phoneme_state_t phon;

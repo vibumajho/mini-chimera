@@ -69,12 +69,14 @@ uses the gap instead of overlapping another control.
 
 Choose a musical note directly from the pitch popup, or double-click the Hz
 value to enter an exact frequency. Off-note frequencies show the nearest note
-and a cent offset, for example `D3+36¢`. Drag the **Body** XY pad to blend gender
-(male to female, horizontally) and age (adult to child, vertically); dragging
-remains captured and clamped when the pointer leaves the pad. Body-mix changes
-preserve the sounding phoneme and morph its articulation to the new body rather
-than stopping it. If no audio device is available, the head and controls remain
-usable and the GUI reports silent operation.
+and a cent offset, for example `D3+36¢`. The **Body** XY pad and its gender/age
+readouts are disabled and fixed at Male/Adult while the engine has no genuine
+alternative anatomical structures. The whole group is muted, and hovering it
+shows the not-allowed cursor in both the standalone and AU. Their capture,
+editing, and gesture code is preserved for future use; see [`todo.md`](todo.md).
+If no audio device is
+available, the head and controls remain usable and the GUI reports silent
+operation.
 
 Parameters are organized into **Voice**, **Tongue**, and **Mouth** tabs, with a
 two-column grid for the active category. Vertical-drag a numeric value to adjust
@@ -135,9 +137,12 @@ excluded from it. MIDI belongs to the standalone shell described above, not
 to synthesis. Internal gestures still provide articulatory attacks, releases,
 diphthong transitions, taps, trills, and stop/affricate release behavior.
 
-As approved for this first PoC, every body uses the generated male full-physics
-network topology. Anatomy, calibrated phoneme tables, body scale, default pitch,
-and glottis-port length/slit follow the selected body or blend; network
-resolution, noise-source placement resolution, wall constants, and the other
-network constants remain male. Exact per-body generated topologies are a later
-fidelity improvement, not a claim of the current implementation.
+The current engine uses only the generated adult-male full-physics network
+topology, anatomy, calibrated phoneme tables, and 112 Hz default speaking pitch.
+The former female/child alternatives and three-body blending were pseudo
+structures built around that same male topology and have been removed. Public
+body/gender/age entry points remain as fixed-Male compatibility plumbing:
+getters report Male and zero, finite mix writes have no effect, and selecting
+Female or Child through `chimera_set_body` is rejected. Real alternative
+anatomies are future work tracked in [`todo.md`](todo.md), not a claim of the
+current implementation.

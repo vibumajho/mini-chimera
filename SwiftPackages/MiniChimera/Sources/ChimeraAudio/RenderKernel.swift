@@ -325,13 +325,15 @@ extension ChimeraRenderEngine {
     /// (host-sourced changes); optimistic events skip it — their
     /// producer already mirrored the same accepted target.
     ///
-    /// GENDER/AGE re-seat the body mix and, on engines that stop the
-    /// active phoneme there, would leave a sounding voice silent while
-    /// `VoiceState` still believed it played. A same-value write is
-    /// skipped entirely (it could only disturb the voice); an actual
-    /// change captures the started state and the sounding phoneme first
-    /// and preserves the voice across the change (see
-    /// `preserveSoundingPhoneme(wasStarted:)`).
+    /// GENDER/AGE are fixed male: the clamp normalizes every finite
+    /// value to 0, so this branch sees (and mirrors) the fixed-male 0
+    /// the engine already holds and every write is a same-value no-op —
+    /// the engine is never re-seated and a sounding voice is never
+    /// disturbed. The morph-preserving handling below is kept verbatim
+    /// for a future morphing engine (on engines that stop the active
+    /// phoneme at a mix re-seat it restarts the same sounding phoneme,
+    /// so a voice never goes silent while `VoiceState` still believes it
+    /// plays).
     private func setEngineParameter(_ index: Int, value: Float, mirror: Bool) {
         guard value.isFinite else { return }
         let param = parameter(index)
@@ -371,12 +373,12 @@ extension ChimeraRenderEngine {
     /// The atomic gender/age body-mix change (the `.bodyMix` command; its
     /// producer already mirrored both accepted slots). Exactly the
     /// individual GENDER/AGE parameter semantics of
-    /// `setEngineParameter(_:value:mirror:)`: a same-value write is
-    /// skipped so it can never disturb a sounding voice, and an actual
-    /// change preserves the sounding phoneme across the mix re-seat. The
-    /// mix is an immediate change of both sides, so any ramp active on
-    /// either is cancelled. Direct queue users' raw values are clamped
-    /// here exactly as the engine would.
+    /// `setEngineParameter(_:value:mirror:)` — with the body mix fixed
+    /// male, every finite direct-queue value clamps to 0 here and the
+    /// write stays a same-value no-op that can never disturb a sounding
+    /// voice. The mix is an immediate change of both sides, so any ramp
+    /// active on either is cancelled; the morph-preserve plumbing is kept
+    /// verbatim for a future morphing engine.
     private func applyBodyMix(gender: Float, age: Float) {
         guard let targetGender = clampedParameterValue(Int(CHIMERA_PARAM_GENDER.rawValue), gender),
               let targetAge = clampedParameterValue(Int(CHIMERA_PARAM_AGE.rawValue), age) else { return }
@@ -1019,7 +1021,8 @@ extension ChimeraRenderEngine {
     /// per output sample (no grid); a pronunciation ramp applies nothing
     /// at its start — its end index selects at the ramp's end. Both ends
     /// clamp into the parameter's static range, so the whole ramp stays
-    /// inside it.
+    /// inside it — and the GENDER/AGE ends normalize to 0 (fixed male),
+    /// so a body ramp is a constant-0 line.
     private func registerRamp(address: AUParameterAddress, explicitStart: AUValue, endValue: AUValue,
                               fromCurrent: Bool, duration: Int, at position: Int) {
         guard duration > 0, endValue.isFinite else { return }

@@ -1,16 +1,18 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (c) 2026 mini-chimera-nrpn-poc contributors
  *
- * Body-change continuity: an actual gender/age parameter or body-mix
- * change must never leave a sounding voice silent while VoiceState
- * still believes it plays. Morph-preserving engines keep the phoneme
- * across the change; engines that stop it get the very same sounding
- * phoneme restarted immediately (the legacy fallback). Same-value writes
- * are pure no-ops. Every assertion below holds on both kinds of
- * engine: it checks the outcome — still started, still the sounding
- * phoneme (after a mid-note selection change, the NEW one — the voice
- * transitions to it), pitch/amplitude/identity/preview retained, finite
- * nonzero audio — never the mechanism.
+ * Body-write dormancy: the engine's body is FIXED MALE, and the
+ * adapter's central clamp normalizes every finite GENDER/AGE value to 0
+ * on every producer path. An inert body write — an immediate parameter
+ * write, the atomic body-mix command, a pre-allocation patch target —
+ * must therefore land as the fixed-male zeros everywhere (engine state
+ * and optimistic mirrors) and must never disturb a sounding voice: no
+ * re-seat, no restart, no re-onset, pitch/amplitude/identity/preview
+ * retained, finite nonzero audio throughout, and the voice lifecycle
+ * (note-off stops it normally) uninterrupted. Non-finite body values
+ * keep failing their producers (covered in OptimisticMirrorTests and
+ * MIDINoteAndPreviewTests); the morphing-era probes and real-morph
+ * assertions are gone with the behavior they measured.
  */
 
 import AVFoundation
@@ -58,28 +60,7 @@ final class BodyChangeTests: XCTestCase {
         (MIDI.noteOff(channel: channel), n, 0)
     }
 
-    /// Whether the linked engine preserves the active phoneme across an
-    /// actual body change (the seamless morph), measured once on a
-    /// private probe instance. The outcome assertions in this file hold
-    /// on both kinds of engine; the change-block continuity assertions —
-    /// the seamless morph's own guarantee — are applied only when the
-    /// new path is available, and a legacy engine's restart fallback is
-    /// tolerated instead.
-    private static let linkedEnginePreservesPhoneme: Bool = {
-        let probe = ChimeraRenderEngine()
-        guard probe.allocateRenderResources(sampleRate: 44100, maximumFrames: 256),
-              chimera_start(probe.engine!, "AA") == CHIMERA_OK,
-              chimera_is_started(probe.engine!) != 0 else {
-            probe.deallocateRenderResources()
-            return false
-        }
-        defer { probe.deallocateRenderResources() }
-        let target: Float = chimera_get_parameter(probe.engine!, CHIMERA_PARAM_GENDER) < 0.5 ? 0.75 : 0.25
-        _ = chimera_set_parameter(probe.engine!, CHIMERA_PARAM_GENDER, target)
-        return chimera_is_started(probe.engine!) != 0
-    }()
-
-    func testSustainedNoteSurvivesGenderAutomation() {
+    func testInertGenderWriteNormalizesToZeroAndLeavesTheVoiceUntouched() {
         _ = render(midi: [noteOn(60)])
         _ = render(frames: 4096) // develop the sustained vowel
         let before = render(frames: 2048)
@@ -88,26 +69,25 @@ final class BodyChangeTests: XCTestCase {
         XCTAssertTrue(engine.mirroredSelection().isStarted)
         XCTAssertEqual(engine.voice.soundingPhoneme, .aa, "the note sounds the selected .aa")
 
+        // Any finite value is accepted (so callers cannot distinguish the
+        // dormant control by its result) and normalizes to the fixed-male
+        // 0 immediately, before any render.
         XCTAssertTrue(engine.enqueueParameter(CHIMERA_PARAM_GENDER, value: 0.7))
-        XCTAssertEqual(engine.mirroredSlot(0), 0.7, "the optimistic target is visible before the render")
+        XCTAssertEqual(engine.mirroredSlot(0), 0, "the optimistic target is the fixed-male 0")
 
-        let during = render(frames: 1024) // the block that applies the change
-        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0.7)
+        let during = render(frames: 1024) // the block that consumes the command
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0)
         XCTAssertTrue(engine.mirroredSelection().isStarted,
-                      "still sounding after the change (preserved, or restarted if the engine stops it)")
+                      "still sounding after the inert write")
         XCTAssertEqual(engine.voice.audibleIdentity, VoiceState.identity(channel: 0, note: 60),
                        "the note identity is retained")
         XCTAssertEqual(engine.voice.soundingPhoneme, .aa)
         XCTAssertEqual(chimera_get_pitch(engine.engine!), Float(Fixture.noteHz(60)), accuracy: 0.01,
-                       "the explicit note pitch survives the body change")
-        // The seamless-morph contract when the engine provides it: the
-        // change block itself stays continuous (an unnecessary restart
-        // would re-onset and dip); a legacy engine's restart fallback is
-        // tolerated by the outcome assertions above instead.
-        if Self.linkedEnginePreservesPhoneme {
-            XCTAssertGreaterThanOrEqual(Signal.rms(during, range: 0..<256), 0.5 * beforeRMS,
-                                        "a preserving engine is never retriggered by the adapter")
-        }
+                       "the explicit note pitch survives the inert write")
+        // Nothing applies at all, so the change block stays continuous (a
+        // restart would re-onset and dip).
+        XCTAssertGreaterThanOrEqual(Signal.rms(during, range: 0..<256), 0.5 * beforeRMS,
+                                    "the sustained voice is never retriggered by an inert write")
 
         let after = render(frames: 4096)
         XCTAssertTrue(Signal.allFinite(after))
@@ -115,7 +95,7 @@ final class BodyChangeTests: XCTestCase {
                               "the sustained note keeps producing finite nonzero audio")
     }
 
-    func testSustainedNoteSurvivesBodyMixCommand() {
+    func testInertBodyMixCommandNormalizesToZeroAndLeavesTheVoiceUntouched() {
         _ = render(midi: [noteOn(62)])
         _ = render(frames: 4096)
         let before = render(frames: 2048)
@@ -124,26 +104,24 @@ final class BodyChangeTests: XCTestCase {
         XCTAssertTrue(engine.mirroredSelection().isStarted)
 
         XCTAssertTrue(engine.enqueueBodyMix(gender: 0.8, age: 0.4))
-        XCTAssertEqual(engine.mirroredSlot(0), 0.8)
-        XCTAssertEqual(engine.mirroredSlot(1), 0.4)
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
 
         let during = render(frames: 1024)
-        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0.8)
-        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0.4)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), 0)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0)
         XCTAssertTrue(engine.mirroredSelection().isStarted,
-                      "still sounding after the atomic mix change")
+                      "still sounding after the inert atomic mix command")
         XCTAssertEqual(engine.voice.audibleIdentity, VoiceState.identity(channel: 0, note: 62))
-        if Self.linkedEnginePreservesPhoneme {
-            XCTAssertGreaterThanOrEqual(Signal.rms(during, range: 0..<256), 0.5 * beforeRMS,
-                                        "a preserving engine is never retriggered by the adapter")
-        }
+        XCTAssertGreaterThanOrEqual(Signal.rms(during, range: 0..<256), 0.5 * beforeRMS,
+                                    "the atomic mix command disturbs nothing")
 
         let after = render(frames: 4096)
         XCTAssertTrue(Signal.allFinite(after))
         XCTAssertGreaterThan(Signal.rms(after), 0.001)
     }
 
-    func testMidNoteSelectionTransitionsAndBodyMorphRetargetsTheNewPhoneme() {
+    func testMidNoteSelectionThenInertBodyWriteKeepsTheTransitionedPhoneme() {
         _ = render(midi: [noteOn(60)]) // sounds the default selection, .aa
         _ = render(frames: 2048)
         XCTAssertEqual(engine.voice.soundingPhoneme, .aa)
@@ -159,13 +137,15 @@ final class BodyChangeTests: XCTestCase {
         XCTAssertTrue(engine.mirroredSelection().isStarted)
         XCTAssertEqual(engine.voice.audibleIdentity, identity)
 
-        // The body change preserves/restarts the sounding phoneme — now
-        // the NEW one (.iy), not the original .aa.
+        // The inert body write lands as the fixed-male 0 and changes
+        // nothing about the sounding voice — which keeps sounding the
+        // transitioned phoneme (.iy).
         XCTAssertTrue(engine.enqueueParameter(CHIMERA_PARAM_AGE, value: 0.6))
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
         _ = render(frames: 1024)
-        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0.6)
+        XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE), 0)
         XCTAssertEqual(engine.voice.soundingPhoneme, .iy,
-                       "the subsequent body morph retargets the NEW phoneme")
+                       "the inert write leaves the transitioned phoneme sounding")
         XCTAssertTrue(engine.mirroredSelection().isStarted)
         XCTAssertEqual(engine.voice.audibleIdentity, identity, "the note identity survives both changes")
         XCTAssertEqual(chimera_get_pitch(engine.engine!), Float(Fixture.noteHz(60)), accuracy: 0.01,
@@ -175,17 +155,19 @@ final class BodyChangeTests: XCTestCase {
         XCTAssertGreaterThan(Signal.rms(after), 0.0005)
     }
 
-    func testSameValueWritesDoNotRetrigger() {
+    func testRepeatedInertWritesKeepTheVoiceContinuous() {
         _ = render(midi: [noteOn(69)])
         _ = render(frames: 4096) // develop the sustained vowel
         let before = render(frames: 2048)
         let beforeRMS = Signal.rms(before)
         XCTAssertGreaterThan(beforeRMS, 0.002)
 
-        // A same-value GENDER write is a pure no-op: the sustained voice
-        // continues seamlessly, without the near-silent onset dip a
-        // wipe-and-restart would leave at the block head.
+        // Every body write is effectively same-value (the fixed-male 0
+        // the engine already holds): the sustained voice continues
+        // seamlessly across a run of them, without the near-silent onset
+        // dip a wipe-and-restart would leave at the block head.
         let gender = chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER)
+        XCTAssertEqual(gender, 0)
         XCTAssertTrue(engine.enqueueParameter(CHIMERA_PARAM_GENDER, value: gender))
         let same = render(frames: 2048)
         XCTAssertEqual(chimera_get_parameter(engine.engine!, CHIMERA_PARAM_GENDER), gender)
@@ -193,16 +175,18 @@ final class BodyChangeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Signal.rms(same, range: 0..<256), 0.5 * beforeRMS,
                                     "the sustained voice is continuous across the no-op write")
 
-        // The same through the atomic body-mix command.
-        let age = chimera_get_parameter(engine.engine!, CHIMERA_PARAM_AGE)
-        XCTAssertTrue(engine.enqueueBodyMix(gender: gender, age: age))
+        // The same through the atomic body-mix command, and with values
+        // that used to clamp before normalizing.
+        XCTAssertTrue(engine.enqueueBodyMix(gender: 2.0, age: -1.0))
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
         let sameMix = render(frames: 2048)
         XCTAssertTrue(engine.mirroredSelection().isStarted)
         XCTAssertGreaterThanOrEqual(Signal.rms(sameMix, range: 0..<256), 0.5 * beforeRMS,
-                                    "a no-op body mix leaves the voice continuous too")
+                                    "a body-mix write leaves the voice continuous too")
     }
 
-    func testPreviewSurvivesBodyMixChange() {
+    func testPreviewSurvivesInertBodyMixWrite() {
         XCTAssertTrue(engine.enqueuePreviewStart(.iy, hz: 300))
         _ = render(frames: 2048)
         XCTAssertTrue(engine.voice.previewActive)
@@ -210,8 +194,10 @@ final class BodyChangeTests: XCTestCase {
         XCTAssertEqual(chimera_get_pitch(engine.engine!), 300, accuracy: 0.01)
 
         XCTAssertTrue(engine.enqueueBodyMix(gender: 0.9, age: 0.1))
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
+        XCTAssertEqual(engine.mirroredSlot(1), 0)
         _ = render(frames: 1024)
-        XCTAssertTrue(engine.voice.previewActive, "the preview state survives the body change")
+        XCTAssertTrue(engine.voice.previewActive, "the preview state survives the inert write")
         XCTAssertTrue(engine.mirroredSelection().isStarted)
         XCTAssertEqual(chimera_get_pitch(engine.engine!), 300, accuracy: 0.01,
                        "the explicit preview pitch is preserved")
@@ -222,25 +208,30 @@ final class BodyChangeTests: XCTestCase {
         XCTAssertGreaterThan(Signal.rms(after), 0.001)
     }
 
-    func testPreservedVoiceStillStopsOnNoteOff() {
+    func testVoiceStillStopsOnNoteOffAfterAnInertBodyWrite() {
         _ = render(midi: [noteOn(60)])
         _ = render(frames: 1024)
         XCTAssertTrue(engine.enqueueParameter(CHIMERA_PARAM_GENDER, value: 0.5))
+        XCTAssertEqual(engine.mirroredSlot(0), 0)
         _ = render(frames: 512)
         XCTAssertTrue(engine.mirroredSelection().isStarted)
         _ = render(midi: [noteOff(60)])
         XCTAssertNil(engine.voice.audibleIdentity)
         XCTAssertFalse(engine.mirroredSelection().isStarted,
-                       "the preserved voice stops normally on note-off")
+                       "the voice stops normally on note-off after an inert body write")
     }
 
-    func testLifecycleRestoreDoesNotRestartWhenNoPhonemeIsActive() {
-        // A pre-allocation gender target: the first allocation restores it
-        // into the fresh, silent engine without attempting any phoneme.
+    func testPreAllocationBodyTargetRestoresNormalizedToZero() {
+        // A pre-allocation gender target: accepted (so producers cannot be
+        // distinguished by result) and normalized to 0 before it reaches
+        // the mirror or the first allocation's patch restore; the fresh,
+        // silent engine already holds the fixed-male 0, so the restore is
+        // a same-value skip and starts nothing.
         let fresh = ChimeraRenderEngine()
         XCTAssertTrue(fresh.enqueueParameter(CHIMERA_PARAM_GENDER, value: 0.6))
+        XCTAssertEqual(fresh.mirroredSlot(0), 0)
         XCTAssertTrue(fresh.allocateRenderResources(sampleRate: 44100, maximumFrames: 1024))
-        XCTAssertEqual(chimera_get_parameter(fresh.engine!, CHIMERA_PARAM_GENDER), 0.6)
+        XCTAssertEqual(chimera_get_parameter(fresh.engine!, CHIMERA_PARAM_GENDER), 0)
         XCTAssertFalse(fresh.mirroredSelection().isStarted, "the restore started nothing")
         fresh.deallocateRenderResources()
     }

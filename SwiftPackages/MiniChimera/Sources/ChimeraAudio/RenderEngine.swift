@@ -629,19 +629,29 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     /// and clamped at its producer, so the engine's clamping setters
     /// accept them unchanged. Values that already match are skipped, so a
     /// default-state restore leaves the fresh instance's pristine rest
-    /// state untouched (a gender/age write, even with the same value,
-    /// would re-seat the body mix). The pitch mirror's value — the last
-    /// actual pitch before the reconfiguration, or the pending preview
-    /// target — becomes the fresh instance's manual preview pitch, so the
-    /// next preview continues where the voice left off; no phoneme is
-    /// restarted here (a fresh instance has no active engine phoneme).
-    /// The mirror itself is never overwritten here, and the generation
-    /// word is never reset, so the UI's liveness stamp and any pending
-    /// selection survive reconfigurations.
+    /// state untouched (a body-mix write, even with the same value, would
+    /// re-seat the mix on an engine that still morphs). The gender/age
+    /// slots restore normalized to 0 — the fixed-male gate against a
+    /// stale nonzero body-mix mirror reaching a fresh engine. The pitch
+    /// mirror's value — the last actual pitch before the reconfiguration,
+    /// or the pending preview target — becomes the fresh instance's
+    /// manual preview pitch, so the next preview continues where the
+    /// voice left off; no phoneme is restarted here (a fresh instance has
+    /// no active engine phoneme). The mirror itself is never overwritten
+    /// here, and the generation word is never reset, so the UI's liveness
+    /// stamp and any pending selection survive reconfigurations.
     private func restorePatchFromMirror() {
         for slot in 0..<ChimeraAudioMirrorSlot.parameterCount {
             let param = parameter(Int(slot))
-            let target = mirrorLoad(slot)
+            var target = mirrorLoad(slot)
+            // Fixed male: a finite stale body-mix mirror normalizes to 0
+            // exactly as every producer path does; a non-finite slot
+            // passes through unchanged and fails in the engine setter as
+            // before.
+            if (slot == UInt32(CHIMERA_PARAM_GENDER.rawValue) || slot == UInt32(CHIMERA_PARAM_AGE.rawValue)),
+               target.isFinite {
+                target = 0
+            }
             if chimera_get_parameter(engine, param) != target {
                 _ = chimera_set_parameter(engine, param, target)
             }
@@ -691,9 +701,12 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
     }
 
     /// Sets the gender/age body mix atomically: `value` = gender `0...1`,
-    /// `auxiliary` = `Float(age).bitPattern` (age `0...1`). Both clamp
-    /// to their static ranges and are mirrored immediately; non-finite
-    /// values are refused without queueing.
+    /// `auxiliary` = `Float(age).bitPattern` (age `0...1`). Both validate
+    /// like any parameter and — the body mix being fixed male — every
+    /// finite value normalizes to 0 before it is mirrored or queued, so
+    /// the command is always an inert same-value write; non-finite values
+    /// are refused without queueing. The plumbing is kept unchanged for a
+    /// future morphing engine.
     @discardableResult
     public func enqueueBodyMix(gender: Float, age: Float) -> Bool {
         guard let clampedGender = clampedParameterValue(0, gender),
@@ -910,8 +923,18 @@ public final class ChimeraRenderEngine: @unchecked Sendable {
 
     /// Clamps one value into a parameter's static engine range
     /// (instance-free metadata; safe on any producer thread).
+    ///
+    /// The body mix is FIXED MALE: a finite GENDER/AGE value normalizes
+    /// to 0 here — the one central gate every producer passes through —
+    /// so immediate writes, body-mix commands, scheduled immediate
+    /// events, scheduled ramps and their optimistic mirrors can never
+    /// carry a nonzero body target. The parameters' public 0...1
+    /// metadata is untouched; non-finite values are refused as before.
     func clampedParameterValue(_ index: Int, _ value: Float) -> Float? {
         guard value.isFinite else { return nil }
+        if index == Int(CHIMERA_PARAM_GENDER.rawValue) || index == Int(CHIMERA_PARAM_AGE.rawValue) {
+            return 0
+        }
         var low: Float = 0
         var high: Float = 0
         chimera_parameter_range(parameter(index), &low, &high)

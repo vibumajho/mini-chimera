@@ -49,53 +49,53 @@ typedef struct Chimera Chimera;   /* opaque */
 Chimera *chimera_create(void);
 void chimera_destroy(Chimera *c);
 /* Back to the rest state: neutral articulation, no phoneme, gate closed, internal
- * clocks/PRNGs re-initialised. Pitch, body/mix and all parameters are kept.
+ * clocks/PRNGs re-initialised. Pitch and all parameters are kept (the body is fixed;
+ * see the body section below).
  * Recovers from anything, including a non-finite output watchdog trip. */
 void chimera_reset(Chimera *c);
 
 /* ----------------------------------------------------------------------- body --- */
 
+/* The engine is fixed to the adult male body (the imported male full-physics airway, the
+ * male calibrated tables, the 112 Hz speaking pitch): there is no body morphing. The
+ * body/gender/age API below exists only so existing hosts keep working, and a future
+ * engine with real structures can re-arm it (the per-body plumbing is kept dormant
+ * internally). */
 typedef enum ChimeraBody {
     CHIMERA_BODY_MALE = 0,
-    CHIMERA_BODY_FEMALE = 1,
-    CHIMERA_BODY_CHILD = 2,
-    CHIMERA_BODY_BLENDED = 3   /* read-only result of a gender/age mix; set_body keeps the mix */
+    CHIMERA_BODY_FEMALE = 1,   /* kept for API stability; set_body rejects it */
+    CHIMERA_BODY_CHILD = 2,    /* kept for API stability; set_body rejects it */
+    CHIMERA_BODY_BLENDED = 3   /* kept for API stability; reads as the fixed male */
 } ChimeraBody;
 
-/* Switch the body: the anatomy's geometry, the control's body scale and the calibrated
- * phoneme tables follow. The airway's physics topology is the shared male one at
- * CHIMERA_SAMPLE_RATE (principal's decision for this PoC). MALE/FEMALE/CHILD set the mix
- * to that whole body; BLENDED keeps the current gender/age mix. The change is a seamless
- * morph: a sounding phoneme keeps sounding (its table rows and its gestures follow the
- * new body's calibrated tables, timing untouched), a release tail keeps playing, and the
- * audio state — pressures, glottis phase, gate, pitch glide, score timing — is
- * preserved; a same-value write changes nothing at all. An explicitly set pitch is
- * preserved; otherwise the pitch follows the new body. */
+/* Select the body. MALE succeeds as a no-op (the engine is already the fixed male).
+ * BLENDED also succeeds as a no-op, representing the current fixed male. FEMALE, CHILD
+ * and any other value return CHIMERA_ERR_INVALID with the state untouched. Nothing
+ * morphs: a sounding phoneme, the audio state and the pitch are simply unaffected. */
 int chimera_set_body(Chimera *c, ChimeraBody body);
+/* Always CHIMERA_BODY_MALE (the fixed body; a NULL handle reads as the male too). */
 ChimeraBody chimera_get_body(const Chimera *c);
 
-/* Set both blend controls atomically: gender 0 male -> 1 female, age 0 adult ->
- * 1 child. Finite values are clamped to 0..1; both are stored and the mix morphs
- * exactly once — the same effect as the individual gender/age changes: a sounding
- * phoneme keeps sounding (a seamless morph through the new mix's tables), the audio
- * state is preserved, and an explicitly set pitch and all source parameters are kept.
- * A same-value write changes nothing. A NULL handle or a non-finite value is rejected
- * with the state untouched. */
+/* Set both former blend controls atomically — compatibility-only in the fixed-male
+ * engine: a NULL handle or a non-finite value is rejected with CHIMERA_ERR_INVALID and
+ * the state untouched; finite values keep the old accept-and-clamp contract and return
+ * CHIMERA_OK while changing nothing (gender/age read 0 whatever was written, and no
+ * audio, morph or storage happens). */
 int chimera_set_body_mix(Chimera *c, float gender, float age);
 
 /* ---------------------------------------------------------------------- pitch --- */
 
-/* Fundamental frequency in Hz. Must be finite and > 0. Kept across body/mix changes
- * (until then the pitch follows the body's speaking pitch: male 112, female 205,
- * child 250 Hz, blended as their weighted mean). */
+/* Fundamental frequency in Hz. Must be finite and > 0. Kept across resets and body/mix
+ * writes (the default, until chimera_set_pitch, is the male body's 112 Hz speaking
+ * pitch). */
 int chimera_set_pitch(Chimera *c, float hz);
 float chimera_get_pitch(const Chimera *c);
 
 /* ------------------------------------------------------------------ phonemes --- */
 
 /* 1 when chimera_start would accept the symbol. A single ARPAbet phone (optionally with
- * a stress digit, "AH0") or a single IPA symbol ("ɑ", "aɪ", "tʃ", "ʔ"), in the current
- * body's calibrated tables. */
+ * a stress digit, "AH0") or a single IPA symbol ("ɑ", "aɪ", "tʃ", "ʔ"), in the male
+ * calibrated tables (the engine's one inventory). */
 int chimera_phoneme_valid(const char *single_arpabet_or_ipa);
 /* Open a phoneme. Any previous phoneme is stopped first (with its release behaviour).
  * 0 on success, negative on an invalid symbol (the engine state is then untouched). */
@@ -280,8 +280,9 @@ int chimera_render(Chimera *c, float *out_frames, uint32_t frame_count);
 /* ---------------------------------------------------------------- parameters --- */
 
 /* Source controls and the 17 articulators (in ch_tract.h ArticKey order). Gender/age are
- * the 0..1 blend controls (0 male/adult -> 1 female/child); they scale the anatomy, the
- * glottis and the calibrated phoneme tables together. */
+ * this engine's former blend controls, kept for interface stability: the engine is fixed
+ * to the adult male, so writing them is accepted and has no effect (they always read 0),
+ * and their metadata keeps the 0..1 range with default 0. */
 typedef enum ChimeraParameter {
     CHIMERA_PARAM_GENDER = 0,
     CHIMERA_PARAM_AGE,
@@ -323,11 +324,10 @@ float chimera_parameter_default(ChimeraParameter p);
 float chimera_get_parameter(const Chimera *c, ChimeraParameter p);
 /* Articulators: the value set (the articulator's target; the physics then follows it —
  * the tongue tip's target follows its rest position unless a phoneme holds it).
- * Sources/gender/age: the value set. */
+ * Sources: the value set. Gender/age are accepted and have no effect (fixed male). */
 /* Set a parameter. Non-finite values and bad enums are rejected; finite values outside
- * the parameter's range are clamped into it. Gender/age changes morph the mix in place
- * (the same seamless morph as chimera_set_body_mix: a sounding phoneme keeps sounding;
- * pitch is preserved). */
+ * the parameter's range are clamped into it. Gender/age keep that validation contract
+ * but change nothing (see the body section above). */
 int chimera_set_parameter(Chimera *c, ChimeraParameter p, float value);
 
 /* ----------------------------------------------------------------------- head --- */

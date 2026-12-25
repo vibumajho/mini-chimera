@@ -78,10 +78,11 @@ cc     = clamp(round((value - minimum) / (maximum - minimum) * 127), 0, 127)
 value  = minimum + (cc / 127) * (maximum - minimum)
 ```
 
-The standalone emits only when the accepted, clamped value actually changes. An XY-pad update emits
-Gender and Age independently, omitting an unchanged side. Incoming mapped CC messages apply the
-decoded value to the same engine and UI mirror without passing through the user-originated output
-callbacks.
+The standalone emits only when the accepted, clamped value actually changes. Gender and Age are
+fixed at zero in the current engine, so their CC20/CC21 assignments remain reserved for future
+body-mix support but produce no accepted change. The shared XY pad and readouts are disabled.
+Incoming mapped CC messages apply the decoded value to the same engine and UI mirror without
+passing through the user-originated output callbacks.
 
 ## Preview notes and microtonal pitch
 

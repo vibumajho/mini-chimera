@@ -1,93 +1,102 @@
-# Handoff: MIDI recording works, AU first-selection replay gap
+# Handoff: fixed-Male engine and disabled body-mix UI
 
-Written 2026-12-24, at the principal's explicit request, before the requested commit. This handoff
-records an outstanding AU replay bug; it does not diagnose or fix that bug.
+Written 2026-12-25, at the principal's explicit request, immediately before the requested commit.
+This handoff records the completed removal of the pseudo anatomical structures and the shared
+standalone/AU presentation of the disabled body-mix controls.
 
 ## Repository state
 
-- HEAD while writing: `c1ab0d00ccce79ee57514ebb81dd196534eb116a`.
-- All implementation and documentation changes described below are **uncommitted** at the time of
-  writing. The principal explicitly requested a commit after this handoff.
+- HEAD while writing: `2a2d45be0b08ccdb41417097a2ae8fe81f56be9e`.
+- All implementation, test, and documentation changes described below are **uncommitted** at the
+  time of writing. The principal explicitly requested this handoff and a following local commit.
 - Previous snapshot:
-  [`archive/2026-12-24-020416Z-before-au-replay-handoff.md`](archive/2026-12-24-020416Z-before-au-replay-handoff.md).
-- Canonical architecture and protocol references: [`../audio-unit.md`](../audio-unit.md),
-  [`../desktop-poc.md`](../desktop-poc.md), [`../midi-output.md`](../midi-output.md), and
-  [`../pronunciation-protocol.md`](../pronunciation-protocol.md).
-- Principal-decision rule for identities, names, and codes/numbers:
-  [`../agent-rules-generic.md`](../agent-rules-generic.md).
+  [`archive/2026-12-25-213648Z-before-fixed-male-handoff.md`](archive/2026-12-25-213648Z-before-fixed-male-handoff.md).
+- Canonical references: [`../todo.md`](../todo.md), [`../desktop-poc.md`](../desktop-poc.md),
+  [`../audio-unit.md`](../audio-unit.md), [`../midi-output.md`](../midi-output.md),
+  [`../phoneme-sequencing.md`](../phoneme-sequencing.md), and
+  [`../../engine/NOTICE.md`](../../engine/NOTICE.md).
 
 ## Implemented state
 
-- **Standalone + Virtual MIDI:** the standalone publishes a process-unique CoreMIDI destination and
-  source. UI-originated engine-parameter changes emit the approved dedicated CC mapping and decode
-  it on input without echo. Preview output includes pronunciation snapshots and note-on/off with
-  microtonal pitch bend, timed so Logic preserves the phoneme and bend-before-note ordering. Preview
-  echo suppression prevents returned output from killing the held voice, and ordinary piano-roll
-  input and later recorded playback still work. The principal confirmed that the Virtual MIDI replay
-  bug is fixed.
-- **Audio Unit:** property 47 advertises one MIDI output and property 63 emits MIDI-1.0 UMP event
-  lists; host protocol properties accept MIDI 1.0 and 2.0. The unsuccessful legacy packet-list
-  fallback was removed. Preview output includes pronunciation snapshots, note-on/off, microtonal
-  bend, bounded transport, refusal retries, and cancellation cleanup. Logic Pro's receiving-track
-  **Internal MIDI In → Instrument Output** route records AU notes and pronunciation changes. AU
-  parameter automation remains native and independent of MIDI routing.
-- **Protocol:** IPA uses dictionary 127 with shifted payloads `1...99`; CC38=0 is unused and never
-  selects AA. ARPAbet dictionary 76 retains its original one-letter bytes. Explicit Pitch Bend
-  Sensitivity messages and NULL-first transactions were removed. The native AU pronunciation
-  parameter retains its original `0...98` range and 99 `IPA (X-SAMPA)` labels.
-- The native UI, catalog of 99 phonemes, parameter automation gestures, saved-state version 2, and
-  explicit non-MPE metadata remain intact.
+### Fixed-Male engine and compatibility API
+
+- The pseudo female/child anatomical definitions, their calibrated phoneme/vowel tables, and
+  three-body blending behavior were removed. The engine uses only the imported adult-male anatomy,
+  calibrated tables, full-physics topology, and 112 Hz default speaking pitch.
+- `voice_bodies.h` and `ch_phon_data.h` carry explicit port-modification provenance: their retained
+  male data is unchanged, and they are no longer represented as fresh generator output.
+- Public body/gender/age symbols, enum values, function signatures, parameter addresses, and
+  `0...1` parameter metadata remain for host compatibility and future genuine structures.
+- `chimera_get_body` reports Male; gender/age getters return zero. Male and Blended body selection
+  succeed as no-ops, Female/Child selection is rejected, and finite gender/age/body-mix writes are
+  accepted without changing state. NULL handles, bad enums, and non-finite values retain their
+  previous rejection behavior.
+- Unused blend storage and active morph paths were removed. `ch_phoneme_retarget` remains as
+  dormant reusable support for future table changes.
+
+### AU normalization and saved state
+
+- The central ChimeraAudio producer clamp normalizes every finite gender/age value to zero for
+  immediate writes, atomic body-mix commands, scheduled events, ramps, and optimistic mirrors.
+- The AU parameter catalog applies the same normalization to saved-state values. Pre-allocation
+  patch restoration also prevents stale finite body values from reaching a fresh engine.
+- Existing AU parameter addresses, commands, and body-mix plumbing remain intact. Inert writes do
+  not disturb active phonemes, pitch, preview state, note identity, or rendered audio.
+
+### Disabled shared UI and visible disability
+
+- `gui/src/ui.zig` keeps the body-mix implementation behind `body_mix_enabled = false`. The X–Y
+  pad and both gender/age readouts reject pad dragging, wheel changes, value dragging, double-click
+  editing, and text commits. The marker and local mirrors are pinned at Male/Adult.
+- The whole body-control group is visibly muted: pad background and border, axis labels, marker,
+  gender/age labels, and numeric values. Active-mode colors and all dormant interaction code remain
+  available for future re-enablement.
+- Hovering the disabled pad or readouts requests `MOUSE_CURSOR_NOT_ALLOWED`; popups and captured
+  background input suppress that request. Cursor requests are deduplicated per view.
+- The AU backend exposes the requested raylib cursor to `MiniChimeraView`, which maps it to native
+  `NSCursor.operationNotAllowed` or `.arrow`. A process-wide weak owner prevents stale views from
+  overriding a newer view's cursor, including the enter/exit race between two visible views.
+  Exit, hiding, and teardown restore the arrow only for the current owner.
+
+### TODO and documentation
+
+- `agent-docs/todo.md` separates **FIXME** from **TODO** and labels entries **Principal** or
+  **Agent**. It covers the confirmed AU replay bug, genuine future anatomical structures, eventual
+  body-mix re-enablement, sequencing research, UI interaction coverage, and installed-component
+  `auval` validation.
+- The TODO explicitly recognizes that the principal has already exercised the component through
+  Logic Pro. It does not misstate interactive host validation as outstanding; only the separate
+  installed-component `auval` check remains unperformed.
+- Canonical engine, desktop, AU, MIDI-output, sequencing, UI-header, and attribution documentation
+  was updated. Human-maintained documentation was not touched.
 
 ## Verification snapshot
 
-- `just au`: passed, including **41/41 packager self-checks** and ad-hoc signature verification.
-- `just au-verify`: bundle structure and ad-hoc signature passed.
-- `just test-swift`: **257/257 tests passed**, 2.42 s wall time.
-- `just test-component-host`: **94/94 checks passed**, 0.34 s scenario time.
-- `just test-virtual-midi`: **22/22 scenarios, 535/535 checks**, 0.03 s runner wall time, plus
-  **100/100 real-engine integration checks**, covering ordinary audible notes, preview echo
-  suppression, initial-phoneme replay, and timed preview phases; 0.62 s combined wall time.
-- `just test`: **17/17 scenarios, 3882/3882 checks**, 4.80 s wall time. Every scenario remained
+- `just build`: passed after the final UI/cursor changes.
+- `just test`: **16/16 scenarios, 3756/3756 checks**, 4.74 s wall time. Every scenario remained
   below the 20 s ceiling.
-- `just test-bridge`: **7/7 scenarios, 248/248 checks**, 0.02 s wall time.
-- Documentation-link checks and `git diff --check` passed.
+- `just au`: passed after the final UI/cursor changes, including **41/41 packager self-checks** and
+  ad-hoc signature verification. Only the existing OpenGL/SwiftPM deprecation warnings appeared.
+- `just test-swift`: **259/259 tests passed**; the final post-cursor run took 4.24 s.
+- `just test-virtual-midi`: **22/22 scenarios, 535/535 checks**, plus **100/100 real-engine
+  integration checks**; 0.03 s runner wall time.
+- `just test-bridge`: **7/7 scenarios, 248/248 checks**, 0.01 s runner wall time.
+- `just test-component-host`: **94/94 checks passed**; the final post-cursor host scenario took
+  0.34 s.
+- `just au-verify`: bundle structure and ad-hoc signature passed after the final build.
+- Documentation-link checks and `git diff --check` passed. The new handoff and archive received an
+  additional explicit relative-link check.
 
-## Outstanding bug confirmed by the principal
+## Outstanding work and boundaries
 
-**AU replay loses the first A of a repeated selection sequence.** With the recording
-`A → A → B → B → C → C`, replay from initial pronunciation `D` produces
-`D → A → B → B → C → C`, not the expected `A → A → B → B → C → C`. AU note recording itself works.
-The first A is not applied, while the second A and later selections are applied. The cause is not
-diagnosed in this handoff, and no further fix was attempted before the requested commit.
-
-The standalone's superficially similar initial-pronunciation replay bug is fixed; this outstanding
-bug is specific to the AU.
-
-## Diagnostic oversight and correction
-
-- For the oversight in the repeated Pitch Bend Sensitivity RPN proposal itself—not only the later
-  causal claim—see the canonical correction in
-  [`../midi-output.md`](../midi-output.md#design-correction-repeated-pitch-bend-sensitivity-rpn).
-- Earlier analysis claimed that Logic Pro coalesced simultaneous CC6 values and thereby discarded the
-  pronunciation dictionary. **That claim was unsupported and is withdrawn.** No authoritative
-  evidence was found that Logic Pro behaves this way. The AU replay cause remains undiagnosed.
-- The MIDI Association's
-  [Control Change table](https://midi.org/midi-1-0-control-change-messages) confirms that RPN and
-  NRPN Data Entry share CC6/CC38 and are order-sensitive. It does not establish Logic-specific
-  coalescing. [JUCE issue #943](https://github.com/juce-framework/JUCE/issues/943) documents similar
-  behavior in JUCE, not Logic Pro. Apple's
-  [Smart Quantize documentation](https://support.apple.com/guide/logicpro/midi-quantization-types-lgcpbc6a2df2/mac)
-  says MIDI events retain their original order.
-- The oversight was presenting a plausible mechanism as fact before proving it through an actual
-  host-level reproduction. Future diagnosis must distinguish recorded evidence from hypotheses and
-  must not infer a host implementation from a protocol conflict alone.
-
-## Boundaries
-
-- No installed `auval`, component installation, system registration, or commit had been performed
-  when this handoff was written. The principal's interactive tests confirmed AU recording and the
-  outstanding replay sequence above.
-- The human-maintained root `README.md` was not edited. Its original ARPAbet exchange remains valid;
-  IPA dictionary 127 is documented in [`../pronunciation-protocol.md`](../pronunciation-protocol.md).
-- No `x-smart` agent was used for the latest work. This handoff was written directly by the main
-  agent, not delegated.
+- The confirmed AU first-selection replay bug is unchanged: replaying
+  `A → A → B → B → C → C` from initial pronunciation `D` still needs diagnosis and a fix. Its
+  reproduction and principal/agent ownership are recorded in [`../todo.md`](../todo.md).
+- Real alternative anatomical structures are future work. The retained enum values and dormant UI
+  code are compatibility scaffolding, not claims that female, child, or blended voices still exist.
+- No installed-component `auval`, component installation, or system registration was performed.
+  The final visual/cursor behavior was build- and host-tested but not manually inspected in a new
+  interactive UI run.
+- No `x-smart` agent was used, per the principal's session-specific instruction. Implementation and
+  validation used GLM 5.3 Flash and DeepSeek 4.1 Flash subagents; this handoff was written directly
+  by the main agent.

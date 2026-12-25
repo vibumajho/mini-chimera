@@ -118,11 +118,17 @@ final class MiniChimeraStateTests: XCTestCase {
         XCTAssertFalse(MiniChimeraParameterCatalog.definitions.contains { $0.id == 0x8002 })
     }
 
-    /// Clamp: finite values clamp into range, non-finite values return the
-    /// default, unknown addresses return nil.
+    /// Clamp: finite values clamp into range — except the body mix,
+    /// where every finite GENDER/AGE value normalizes to 0 (fixed male;
+    /// their public 0...1 metadata is untouched) — non-finite values
+    /// return the default, unknown addresses return nil.
     func testClamp() {
-        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(0, 0.5), 0.5)
-        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(0, -1), MiniChimeraParameterCatalog.definition(id: 0)!.minValue)
+        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(0, 0.5), 0,
+                       "a finite gender value normalizes to the fixed-male 0")
+        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(0, -1), 0,
+                       "a finite gender value normalizes to the fixed-male 0")
+        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(1, 1), 0,
+                       "age normalizes exactly like gender")
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(9, 99), MiniChimeraParameterCatalog.definition(id: 9)!.maxValue)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, 5), 2)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, -5), 0)
@@ -130,7 +136,9 @@ final class MiniChimeraStateTests: XCTestCase {
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, -3), 0,
                        "values below the parameter's minimum clamp to row 0")
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.pronunciationAddress, -1), 0)
-        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(0, .nan), MiniChimeraParameterCatalog.definition(id: 0)!.defaultValue)
+        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(0, .nan), MiniChimeraParameterCatalog.definition(id: 0)!.defaultValue,
+                       "non-finite body values keep returning the default")
+        XCTAssertEqual(MiniChimeraParameterCatalog.clamp(1, .nan), MiniChimeraParameterCatalog.definition(id: 1)!.defaultValue)
         XCTAssertEqual(MiniChimeraParameterCatalog.clamp(MiniChimeraParameterCatalog.masterGainAddress, .infinity),
             MiniChimeraParameterCatalog.defaultGain)
         XCTAssertNil(MiniChimeraParameterCatalog.clamp(0x8003, 7.5))

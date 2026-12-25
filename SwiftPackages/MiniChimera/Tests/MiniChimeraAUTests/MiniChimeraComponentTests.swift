@@ -612,6 +612,50 @@ final class MiniChimeraComponentTests: XCTestCase {
         XCTAssertEqual(dictionary["version"] as? Int, 2)
     }
 
+    /// Saved-state restoration normalizes the body mix: a valid (in its
+    /// public 0...1 metadata) saved gender/age applies through the
+    /// optimistic schedule path as the fixed-male 0, and the state with
+    /// only a body deviation then reads back as the untouched defaults.
+    func testClassInfoRestoreNormalizesBodyMixToZero() {
+        XCTAssertEqual(initialize(), noErr)
+
+        // Build a state dictionary the way a host saves it: gender and
+        // age deviate within their definitions' ranges (the saved-state
+        // validation still accepts them).
+        let modified = MiniChimeraSavedState().dictionaryRepresentation().mutableCopy() as! NSMutableDictionary
+        var parameters = (modified["parameters"] as! NSMutableDictionary).mutableCopy() as! NSMutableDictionary
+        parameters["0"] = NSNumber(value: Float(0.8)) // gender, 0...1
+        parameters["1"] = NSNumber(value: Float(0.2)) // age, 0...1
+        modified["parameters"] = parameters
+
+        var modifiedPointer = Unmanaged.passUnretained(modified).toOpaque()
+        XCTAssertEqual(withUnsafePointer(to: &modifiedPointer) { raw in
+            mc_setProperty(box.impl, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0,
+                           UnsafeRawPointer(raw), UInt32(MemoryLayout<UnsafeRawPointer>.size))
+        }, noErr)
+        let gender = getParameter(0)
+        XCTAssertEqual(gender.status, noErr)
+        XCTAssertEqual(gender.value, 0, "the saved gender restores as the fixed-male 0")
+        let age = getParameter(1)
+        XCTAssertEqual(age.status, noErr)
+        XCTAssertEqual(age.value, 0, "the saved age restores as the fixed-male 0")
+
+        // Restoring the factory defaults afterwards leaves every engine
+        // parameter at its default (the body deviation was normalized
+        // away, so nothing but the pronunciation ever deviated).
+        let defaults = MiniChimeraSavedState().dictionaryRepresentation()
+        var defaultsPointer = Unmanaged.passUnretained(defaults).toOpaque()
+        XCTAssertEqual(withUnsafePointer(to: &defaultsPointer) { raw in
+            mc_setProperty(box.impl, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0,
+                           UnsafeRawPointer(raw), UInt32(MemoryLayout<UnsafeRawPointer>.size))
+        }, noErr)
+        for id in 0..<AudioUnitParameterID(MiniChimeraParameterCatalog.engineParameterCount) {
+            XCTAssertEqual(getParameter(id).value,
+                           chimera_parameter_default(ChimeraParameter(rawValue: id)),
+                           accuracy: 0, "parameter \(id) back at its default")
+        }
+    }
+
     func testPresentPresetGetAndFactoryPresets() {
         let presetResult = getPropertyBuffer(kAudioUnitProperty_PresentPreset, scope: kAudioUnitScope_Global,
                                               element: 0, size: MemoryLayout<AUPreset>.size)

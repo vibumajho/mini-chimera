@@ -6,8 +6,10 @@
 //! the public C surface is Sources/ChimeraUI/include/ChimeraUI.h).
 //!
 //! A compact left column: the head card (title, clipped aspect-preserving
-//! head view), the gender/age XY pad with its inline readouts, the pitch
-//! row (PITCH: note button + list popup opening upward; HZ: exact value)
+//! head view), the gender/age XY pad with its inline readouts (dormant:
+//! the engine's body is fixed male — see body_mix_enabled below), the
+//! pitch row (PITCH: note button + list popup opening upward; HZ: exact
+//! value)
 //! at y322..354 and the pronunciation row (press-and-hold-to-sound +
 //! SELECT) at y356..396. The phoneme selector is a popup: a TOP-LEVEL
 //! dictionary strip, IPA (X-SAMPA) / ARPABET, above the two manner-category
@@ -89,6 +91,19 @@ const c = @import("c");
 /// exported preferred size (ChimeraUI.h: mcui_preferred_width/height).
 pub const window_w = 640;
 pub const window_h = 400;
+
+/// Body-mix enablement (compile-time). The engine's body is FIXED MALE,
+/// so the shared gender/age X-Y pad and its two inline readouts stay part
+/// of the layout but are DORMANT: drawn as one muted group (the dedicated
+/// col_disabled_* colors), pinned to the bottom-left Male/Adult point,
+/// closed to every input — pad press/drag, wheel steps, value drags,
+/// double-click editing and text commits — and advertising the closed
+/// group with MOUSE_CURSOR_NOT_ALLOWED over the pad and the readouts (the
+/// rest of the voice, Male included, stays a normal enabled control). All
+/// the interaction code behind the pad is kept verbatim behind this flag
+/// for future re-enablement together with an engine that morphs the body
+/// mix again: flip this to true and the pad returns unchanged.
+const body_mix_enabled = false;
 
 /// Audio stream sizing: SetAudioStreamBufferSizeDefault sets the size of
 /// EACH of the two sub-buffers raylib allocates (total 4096 frames ≈ 93 ms
@@ -189,6 +204,17 @@ const col_status = Color{ .r = 226, .g = 168, .b = 88, .a = 255 };
 const col_hold_idle = Color{ .r = 46, .g = 110, .b = 66, .a = 255 };
 const col_hold_active = Color{ .r = 76, .g = 176, .b = 96, .a = 255 };
 const col_hold_border = Color{ .r = 110, .g = 200, .b = 126, .a = 255 };
+
+// Dormant body-mix group (body_mix_enabled false): the whole gender/age
+// group — the X-Y pad's background and border, its C/A/M/F axis labels,
+// the pinned Male/Adult marker, the GENDER/AGE row labels and the numeric
+// values — draws in these muted colors so the disability reads at a
+// glance. Only the dormant branches use them; with the flag true the
+// group keeps the theme colors above unchanged.
+const col_disabled_panel = Color{ .r = 15, .g = 16, .b = 23, .a = 255 };
+const col_disabled_border = Color{ .r = 32, .g = 34, .b = 46, .a = 255 };
+const col_disabled_text = Color{ .r = 70, .g = 74, .b = 90, .a = 255 };
+const col_disabled_marker = Color{ .r = 56, .g = 60, .b = 74, .a = 255 };
 
 // Head geometry colors: a plain blue head on a dark card, with distinct
 // tongue/jaw/lip/velum colors.
@@ -609,7 +635,9 @@ pub const App = struct {
     filter_stale: bool = false,
 
     // gender/age live in params (owned by the XY pad + its inline readouts;
-    // the old cycling body combo is gone).
+    // the old cycling body combo is gone). While body_mix_enabled is false
+    // the host sync forces both mirrors to 0, so the pad and the readouts
+    // always show the fixed-male Male/Adult state.
     category: c_int = 0, // active tab: VOICE/TONGUE/MOUTH
 
     popup: Popup = .none, // the single open popup, if any
@@ -658,6 +686,15 @@ pub const App = struct {
     /// non-finite recovery never gesture.
     gesture_param: ?usize = null,
     xy_gesture: bool = false,
+
+    /// The cursor request this view last pushed through SetMouseCursor
+    /// (null until the first frame). The call happens only on a change:
+    /// raylib's GLFW backend builds a fresh standard cursor object per
+    /// non-default call, so an every-frame call would churn cursor objects
+    /// for no effect. Per-view state on purpose: the AU host snapshots
+    /// CORE.Input.Mouse.cursor with each view's CoreData, so a view that
+    /// skips the call still re-imports its own request every frame.
+    cursor_requested: ?c_int = null,
 
     /// Audio-side status line: true while the embedding app's audio path is
     /// up. The standalone main sets it from its raylib stream (false shows
@@ -1137,11 +1174,21 @@ pub const App = struct {
     /// applying. The accepted commit carries a one-shot gesture bracket;
     /// invalid/cancelled edits emit no events. The engine morphs a mix
     /// change, so gender/age commits keep the hold sounding. Defocuses.
+    /// While the body mix is dormant a gender/age editor can never open,
+    /// but a commit never reaches the host either: the fixed-male mirror
+    /// value is restored instead (belt and braces behind the same flag).
     fn commitParamEdit(self: *App) void {
         const pi = switch (self.focus) {
             .parameter => |p| p,
             else => return,
         };
+        const gender_idx: usize = @intCast(c.CHIMERA_PARAM_GENDER);
+        const age_idx: usize = @intCast(c.CHIMERA_PARAM_AGE);
+        if (!body_mix_enabled and (pi == gender_idx or pi == age_idx)) {
+            self.params[pi] = 0;
+            self.focus = .none;
+            return;
+        }
         const allow_percent = self.edit_min == 0.0 and self.edit_max == 1.0;
         if (parseNumeric(&self.param_edit_buf, allow_percent)) |v| {
             const bracket = self.oneShotBracket(pi);
@@ -1247,6 +1294,16 @@ pub const App = struct {
             if (dragging != null and dragging.? == i) continue;
             if (xy_capture and (i == gender_idx or i == age_idx)) continue;
             self.params[i] = self.host.get_parameter(self.host.context, paramIdx(i));
+        }
+        // Dormant body mix: the two mirrors are pinned to the fixed-male
+        // 0 values no matter what the host holds (host automation cannot
+        // move a control that no longer exists), so every readout and the
+        // pad point show Male/Adult. No gesture can own them while
+        // disabled (capture/drag/edit arming is gated off), so the force
+        // cannot fight a live interaction.
+        if (!body_mix_enabled) {
+            self.params[gender_idx] = 0;
+            self.params[age_idx] = 0;
         }
 
         // Pitch: display + note label from the host — never host.set_pitch.
@@ -1588,6 +1645,10 @@ fn numericTextBoxFrame(
 /// flow through set_parameter like any readout (the engine morphs a mix
 /// change, so the hold keeps sounding) and keep the pad/readouts in sync
 /// with the host's clamped values.
+/// Dormant (body_mix_enabled false): the value draws in the muted disabled
+/// color (col_disabled_text), `hovered` can never become true (the wheel
+/// target is gated off), and no editor can open — the whole editing arm
+/// above this function is dead behind the flag.
 fn drawReadout(app: *App, box: c.Rectangle, pi: usize, hovered: bool) void {
     const highlight: Color = if (hovered) col_hold_border else col_panel_border;
     const editing = switch (app.focus) {
@@ -1624,7 +1685,7 @@ fn drawReadout(app: *App, box: c.Rectangle, pi: usize, hovered: bool) void {
             @intFromFloat(box.x + box.width - @as(f32, @floatFromInt(vw)) - 6),
             @intFromFloat(box.y + (box.height - 12) / 2 + 2),
             12,
-            col_text,
+            if (body_mix_enabled) col_text else col_disabled_text,
         );
         if (hovered) {
             // subtle wheel-hover affordance (existing theme colors)
@@ -1730,10 +1791,13 @@ fn drawControls(app: *App, ui: *const Ui) void {
                 app.params[age_idx] = na;
             }
         }
-    } else if (app.popup == .none and
+    } else if (body_mix_enabled and app.popup == .none and
         c.IsMouseButtonPressed(c.MOUSE_BUTTON_LEFT) and
         c.CheckCollisionPointRec(mouse_pos, ui.xy_pad))
     {
+        // Dormant body mix: the whole capture/drag block above is kept
+        // for the future re-enabled pad, but while disabled a press never
+        // arms it (xy_dragging stays false, so the drag branch is dead).
         app.defocusAll(); // commit any editor first, then capture the drag
         app.xy_dragging = true;
         app.xyGestureBegin(); // gender and age begin together on pad capture
@@ -1825,9 +1889,11 @@ fn drawControls(app: *App, ui: *const Ui) void {
     if (app.popup == .none and !capture and std.meta.activeTag(app.focus) == .none) {
         if (c.CheckCollisionPointRec(mouse_pos, ui.hz_box)) {
             wheel_hover = .pitch;
-        } else if (c.CheckCollisionPointRec(mouse_pos, ui.gender_box)) {
+        } else if (body_mix_enabled and c.CheckCollisionPointRec(mouse_pos, ui.gender_box)) {
+            // Dormant body mix: hovering the gender/age readouts never
+            // becomes a wheel target while disabled.
             wheel_hover = .{ .parameter = @intCast(c.CHIMERA_PARAM_GENDER) };
-        } else if (c.CheckCollisionPointRec(mouse_pos, ui.age_box)) {
+        } else if (body_mix_enabled and c.CheckCollisionPointRec(mouse_pos, ui.age_box)) {
             wheel_hover = .{ .parameter = @intCast(c.CHIMERA_PARAM_AGE) };
         } else {
             const cat: usize = @intCast(app.category);
@@ -1862,9 +1928,12 @@ fn drawControls(app: *App, ui: *const Ui) void {
         var pid: ?ValueId = null;
         if (c.CheckCollisionPointRec(mouse_pos, ui.hz_box)) {
             pid = .pitch;
-        } else if (c.CheckCollisionPointRec(mouse_pos, ui.gender_box)) {
+        } else if (body_mix_enabled and c.CheckCollisionPointRec(mouse_pos, ui.gender_box)) {
+            // Dormant body mix: a press/double-click on the gender/age
+            // readouts arms neither a value drag nor an inline editor
+            // while disabled.
             pid = .{ .parameter = @intCast(c.CHIMERA_PARAM_GENDER) };
-        } else if (c.CheckCollisionPointRec(mouse_pos, ui.age_box)) {
+        } else if (body_mix_enabled and c.CheckCollisionPointRec(mouse_pos, ui.age_box)) {
             pid = .{ .parameter = @intCast(c.CHIMERA_PARAM_AGE) };
         } else {
             const cat: usize = @intCast(app.category);
@@ -2054,31 +2123,40 @@ fn drawControls(app: *App, ui: *const Ui) void {
     // arming, clamped drag, release); everything below only draws. The
     // readouts are inline click-to-type editors on the same focus owner; the
     // head rebuild picks up mix changes at its bounded 30 Hz rate.
+    // Dormant (body_mix_enabled false): the pad and its labels draw in the
+    // muted disabled colors with the point pinned to the bottom-left
+    // Male/Adult corner regardless of host state; the pinned values are
+    // literals, not the mirrors, so a stray host state can never flash
+    // through.
     const pad = ui.xy_pad;
-    c.DrawRectangleRec(pad, col_panel);
-    c.DrawRectangleLinesEx(pad, 1, col_panel_border);
-    c.DrawText("C", @intFromFloat(pad.x + 4), @intFromFloat(pad.y + 2), 10, col_text_dim);
-    c.DrawText("A", @intFromFloat(pad.x + 4), @intFromFloat(pad.y + pad.height - 12), 10, col_text_dim);
+    const pad_bg: Color = if (body_mix_enabled) col_panel else col_disabled_panel;
+    const pad_border: Color = if (body_mix_enabled) col_panel_border else col_disabled_border;
+    const pad_label: Color = if (body_mix_enabled) col_text_dim else col_disabled_text;
+    c.DrawRectangleRec(pad, pad_bg);
+    c.DrawRectangleLinesEx(pad, 1, pad_border);
+    c.DrawText("C", @intFromFloat(pad.x + 4), @intFromFloat(pad.y + 2), 10, pad_label);
+    c.DrawText("A", @intFromFloat(pad.x + 4), @intFromFloat(pad.y + pad.height - 12), 10, pad_label);
     // X-axis labels sit between the pad and the readouts (no overlap).
-    c.DrawText("M", @intFromFloat(pad.x + 2), @intFromFloat(pad.y + pad.height + 2), 10, col_text_dim);
-    c.DrawText("F", @intFromFloat(pad.x + pad.width - 8), @intFromFloat(pad.y + pad.height + 2), 10, col_text_dim);
+    c.DrawText("M", @intFromFloat(pad.x + 2), @intFromFloat(pad.y + pad.height + 2), 10, pad_label);
+    c.DrawText("F", @intFromFloat(pad.x + pad.width - 8), @intFromFloat(pad.y + pad.height + 2), 10, pad_label);
     const gender_idx: usize = @intCast(c.CHIMERA_PARAM_GENDER);
     const age_idx: usize = @intCast(c.CHIMERA_PARAM_AGE);
-    const g = std.math.clamp(app.params[gender_idx], 0.0, 1.0);
-    const a = std.math.clamp(app.params[age_idx], 0.0, 1.0);
+    const g: f32 = if (body_mix_enabled) std.math.clamp(app.params[gender_idx], 0.0, 1.0) else 0.0;
+    const a: f32 = if (body_mix_enabled) std.math.clamp(app.params[age_idx], 0.0, 1.0) else 0.0;
     c.DrawCircleV(
         .{ .x = pad.x + g * pad.width, .y = pad.y + (1.0 - a) * pad.height },
         4,
-        col_hold_border,
+        if (body_mix_enabled) col_hold_border else col_disabled_marker,
     );
     // Full-label readout rows: GENDER and AGE, each click-to-type inline on
-    // the shared focus owner. The wheel-hover highlight (border) matches the
-    // wheel hit-test rectangles.
+    // the shared focus owner (dormant while body_mix_enabled is false —
+    // drawReadout draws muted and no input path can reach them). The
+    // wheel-hover highlight (border) matches the wheel hit-test rectangles.
     const gender_hover = if (wheel_hover) |wh| valueIdEq(wh, .{ .parameter = gender_idx }) else false;
     const age_hover = if (wheel_hover) |wh| valueIdEq(wh, .{ .parameter = age_idx }) else false;
-    c.DrawText("GENDER", 8, 278, 10, col_text_dim);
+    c.DrawText("GENDER", 8, 278, 10, pad_label);
     drawReadout(app, ui.gender_box, gender_idx, gender_hover);
-    c.DrawText("AGE", 8, 300, 10, col_text_dim);
+    c.DrawText("AGE", 8, 300, 10, pad_label);
     drawReadout(app, ui.age_box, age_idx, age_hover);
 
     // Active category's sliders in a two-column grid: the central
@@ -2435,6 +2513,31 @@ fn drawControls(app: *App, ui: *const Ui) void {
             }
             app.popup = .none;
         }
+    }
+
+    // Dormant body-mix cursor request: MOUSE_CURSOR_NOT_ALLOWED over the
+    // disabled X-Y pad and the gender/age readouts, MOUSE_CURSOR_DEFAULT
+    // everywhere else (every active-mode frame included). The request is
+    // suppressed while a popup is open or a capture holds the background
+    // input lock — the pad/readouts are painted over or owned by the
+    // gesture then, and a locked background must not advertise
+    // not-allowed. Pure per-frame state: no input path changes. The
+    // standalone applies the request through raylib's own backend; the AU
+    // host reads it back through mcui_platform_mouse_cursor() after each
+    // frame and mirrors it onto the native cursor. The call is pushed only
+    // on a change (cursor_requested: the GLFW backend builds a fresh
+    // standard cursor per non-default call), and the request itself rides
+    // the per-view CORE snapshot, so the AU host's multiplexed views stay
+    // correct without an unconditional per-frame push.
+    const disabled_pointer = !body_mix_enabled and app.popup == .none and !capture and
+        (c.CheckCollisionPointRec(mouse_pos, ui.xy_pad) or
+            c.CheckCollisionPointRec(mouse_pos, ui.gender_box) or
+            c.CheckCollisionPointRec(mouse_pos, ui.age_box));
+    const cursor_request: c_int =
+        if (disabled_pointer) c.MOUSE_CURSOR_NOT_ALLOWED else c.MOUSE_CURSOR_DEFAULT;
+    if (app.cursor_requested == null or app.cursor_requested.? != cursor_request) {
+        c.SetMouseCursor(cursor_request);
+        app.cursor_requested = cursor_request;
     }
 }
 

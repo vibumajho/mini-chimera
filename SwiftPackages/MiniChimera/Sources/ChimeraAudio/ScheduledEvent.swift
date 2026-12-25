@@ -454,8 +454,11 @@ extension ChimeraRenderEngine {
     /// here and the accepted target is mirrored immediately, so a host
     /// GetParameter or a UI poll sees it before the render applies it;
     /// the render later applies the same value without re-mirroring.
-    /// Engine parameter addresses `0...28` clamp to their static ranges;
-    /// the pronunciation address accepts an exact raw `Pronunciation`
+    /// Engine parameter addresses `0...28` clamp to their static ranges —
+    /// the GENDER/AGE addresses normalize every finite value to 0 (the
+    /// fixed-male body mix), so a scheduled body write is always the
+    /// inert same-value 0; the pronunciation address accepts an exact raw
+    /// `Pronunciation`
     /// index `0...98` and mirrors the selection (a consistent generation
     /// bump preserving the started bit); the master gain address clamps
     /// to `0...2`. Non-finite values, a non-exact pronunciation index
@@ -516,7 +519,9 @@ extension ChimeraRenderEngine {
     /// mirror-at-schedule semantics. Values validate exactly like
     /// `scheduleParameterEvent(address:value:offsetSampleFrame:)`:
     /// engine-parameter ends (and starts) clamp to their static ranges —
-    /// the whole ramp then stays inside the range — the master gain
+    /// the whole ramp then stays inside the range, and the GENDER/AGE
+    /// ends (and starts) normalize to 0 (fixed male), so a body ramp is
+    /// a constant-0 line — the master gain
     /// clamps to `0...2`, and the pronunciation address accepts an exact
     /// raw `Pronunciation` index `0...98` as its end value, applied at
     /// the ramp's end. Non-finite values, a non-exact pronunciation end

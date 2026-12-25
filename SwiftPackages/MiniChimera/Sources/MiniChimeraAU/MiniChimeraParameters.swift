@@ -137,10 +137,16 @@ public enum MiniChimeraParameterCatalog {
 
     /// Clamp `value` for the parameter at `id`: finite values clamp into the
     /// parameter's range; non-finite values return the parameter's default;
-    /// nil for an unknown address.
+    /// nil for an unknown address. The body mix is fixed male: every finite
+    /// GENDER/AGE value normalizes to 0 (their public 0...1 metadata is
+    /// untouched); non-finite body values keep returning the default.
     public static func clamp(_ id: AudioUnitParameterID, _ value: Float) -> Float? {
         guard let definition = definition(id: id) else { return nil }
         guard value.isFinite else { return definition.defaultValue }
+        if id == AudioUnitParameterID(CHIMERA_PARAM_GENDER.rawValue)
+            || id == AudioUnitParameterID(CHIMERA_PARAM_AGE.rawValue) {
+            return 0
+        }
         return min(max(value, definition.minValue), definition.maxValue)
     }
 
@@ -195,7 +201,9 @@ public enum MiniChimeraParameterCatalog {
 
     /// AU unit for an engine parameter: gender/age are dimensionless `0...1`
     /// blend controls (`.generic`; `AudioUnitParameterUnit` has no
-    /// "Normalized" member, so the principal picked `.generic`); the
+    /// "Normalized" member, so the principal picked `.generic`) — their
+    /// public metadata is kept unchanged even though the body mix itself
+    /// is fixed male (every accepted value normalizes to 0); the
     /// engine's "s" and "Hz" map to seconds/hertz; any other non-empty engine
     /// unit becomes a custom unit carrying the engine's own spelling
     /// ("cmH2O", "cents", "cm"); the empty unit maps to `.generic`.

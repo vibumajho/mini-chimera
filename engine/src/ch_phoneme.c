@@ -85,66 +85,14 @@ const char *ch_phoneme_expand_ipa(uint32_t index)
 }
 
 /* --------------------------------------------------------------------- tables --- */
-/* the whole-body tables (ch_speech.c's per-body pointers, made explicit instead of global) */
+/* the calibrated tables (ch_speech.c's per-body pointers, made explicit): the male body's,
+ * the one this fixed-male engine carries. `body` is the future real structures' selection
+ * slot; no other body exists, so every value reads the male tables. */
 const ch_phon_tab_t *ch_phoneme_tab(int body)
 {
-    static const ch_phon_tab_t T[3] = {
-        {CH_PHONEMES_MALE, CH_PHON_N, CH_VOWELS_MALE, CH_VOW_N},
-        {CH_PHONEMES_FEMALE, CH_PHON_N, CH_VOWELS_FEMALE, CH_VOW_N},
-        {CH_PHONEMES_CHILD, CH_PHON_N, CH_VOWELS_CHILD, CH_VOW_N},
-    };
-    if (body < 0 || body > 2)
-        return &T[0];
-    return &T[body];
-}
-
-/* ArticPatch::blend (ch_speech.c blend_x): each target the weighted mean of the bodies
- * that have one (a body without it leaves it to the others; none: none) */
-static ch_real blend_x(const ch_real w[3], const ch_real *const x[3])
-{
-    ch_real sum = 0, wsum = 0;
-    int b;
-    for (b = 0; b < 3; b++)
-        if (w[b] > 0 && !is_nan(x[b][0])) {
-            sum += w[b] * x[b][0];
-            wsum += w[b];
-        }
-    return wsum > 0 ? sum / wsum : CH_NAN;
-}
-
-int ch_phoneme_blend(const ch_real w[3], ch_phon_t *out_phon, ch_vowel_t *out_vow, ch_phon_tab_t *tab_out)
-{
-    int b, i, k, near_ = 0;
-    if (!w || !out_phon || !out_vow || !tab_out)
-        return -1;
-    for (b = 0; b < 3; b++)
-        if (w[b] > w[near_])
-            near_ = b;
-    for (i = 0; i < CH_PHON_N; i++) {           /* the nearest's inventory (the same in each), its targets blended */
-        out_phon[i] = CH_PHONEMES_BODY[near_][i];
-        for (k = 0; k < CH_NARTIC; k++) {
-            const ch_real *x[3] = {&CH_PHONEMES_BODY[0][i].t[k], &CH_PHONEMES_BODY[1][i].t[k], &CH_PHONEMES_BODY[2][i].t[k]};
-            out_phon[i].t[k] = blend_x(w, x);
-        }
-    }
-    for (i = 0; i < CH_VOW_N; i++) {
-        out_vow[i] = CH_VOWELS_BODY[near_][i];
-        for (k = 0; k < CH_NARTIC; k++) {
-            const ch_real *x[3] = {&CH_VOWELS_BODY[0][i].t[k], &CH_VOWELS_BODY[1][i].t[k], &CH_VOWELS_BODY[2][i].t[k]};
-            out_vow[i].t[k] = blend_x(w, x);
-        }
-        {
-            const ch_real *f1[3] = {&CH_VOWELS_BODY[0][i].f1, &CH_VOWELS_BODY[1][i].f1, &CH_VOWELS_BODY[2][i].f1};
-            const ch_real *f2[3] = {&CH_VOWELS_BODY[0][i].f2, &CH_VOWELS_BODY[1][i].f2, &CH_VOWELS_BODY[2][i].f2};
-            out_vow[i].f1 = blend_x(w, f1);
-            out_vow[i].f2 = blend_x(w, f2);
-        }
-    }
-    tab_out->phon = out_phon;
-    tab_out->n_phon = CH_PHON_N;
-    tab_out->vow = out_vow;
-    tab_out->n_vow = CH_VOW_N;
-    return 0;
+    static const ch_phon_tab_t T = {CH_PHONEMES_MALE, CH_PHON_N, CH_VOWELS_MALE, CH_VOW_N};
+    (void)body;
+    return &T;
 }
 
 /* ------------------------------------------------------------------ resolution --- */
@@ -649,7 +597,7 @@ void ch_phoneme_tick(ch_phoneme_state_t *st, ch_control_t *c, ch_real now)
         }
 }
 
-/* ------------------------------------------------------------- body morph --- */
+/* ---------------------------------------------------- table re-point (dormant) --- */
 
 /* ch_phoneme_retarget's score half (an open phoneme only): the same-tag gestures'
  * articulator targets become the new rows' values; everything else about each gesture
@@ -691,7 +639,7 @@ static void retarget_score(const ch_phoneme_state_t *st, ch_control_t *c)
             && is_nan(st->def->t[CH_TB_X]))
             continue;
         /* the trill's open half drives the closure articulators to the neutral posture
-         * (template coordinates, the same in every body): keep */
+         * (template coordinates, the same in every table): keep */
         {
             int dom_match = 1, neutral = 1;
             for (k = 0; k < CH_NARTIC; k++) {
