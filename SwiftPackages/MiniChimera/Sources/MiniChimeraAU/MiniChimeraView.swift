@@ -6,36 +6,37 @@
 // macOS raylib backend plugin/raylib/rcore_auhost.c).
 //
 // One AppKit NSView per AU view. Every view owns its MCUI instance, its
-// CoreData + raygui-cursor snapshot, and its pending-input queue; everything
-// else is process-shared through the MCUIRenderer singleton below:
+// CoreData + raygui-cursor snapshot, its own NSOpenGLContext permanently
+// attached to the view, and its pending-input queue; everything else is
+// process-shared through the MCUIRenderer singleton below:
 //
-//   - ONE NSOpenGLContext for the whole process (never one per view), created
-//     lazily on the first visible draw and rebound to whichever view draws
-//     this frame (view = view + update + makeCurrentContext). Multiplexing a
-//     single context over the views — instead of giving each view its own GL
-//     context sharing raylib's objects — keeps all renderer globals (rlgl
-//     batch state, default font, textures) coherent: there is only ever one
-//     live GL state machine for raylib to draw into. (NSOpenGLContext
-//     shareContext: would give each view its own state machine over shared
-//     objects; rlgl's batched state would still be incoherent across views.)
+//   - A persistent primary NSOpenGLContext for the whole process, created
+//     lazily on the first visible draw. It owns the one-time raylib
+//     initialization and the shared GL object group; each view's own
+//     NSOpenGLContext is created with the same pixel format and share:
+//     primary, and stays attached to that view for its lifetime. Frames
+//     only make the drawing view's own context current — no shared context
+//     is retargeted between views. A view's context is detached only when
+//     that view tears down; the primary context stays alive until the last
+//     view tears down.
 //   - The one-time mcui_platform_init / baseline CoreData snapshot / shared
 //     view count / mcui_platform_close after the last view tears down.
 //   - The process-global @convention(c) swap callback, which presents by
-//     flushing whatever context is current (the one the backend drew into).
+//     flushing whatever context is current (the drawing view's own context).
 //
 // Frame protocol per visible view (all on the main thread, matching
-// ChimeraUI.h "AU per-view frame protocol"): bind the shared context to this
-// view; import this view's snapshot and raygui cursor state; reset raylib's
-// frame clock when the presented view changed; set the viewport to the fixed
-// logical 640x400; drain this view's pending input; mcui_frame(dt);
-// mcui_platform_finish_frame (swap + input latch); export snapshot and
-// cursor state back.
+// ChimeraUI.h "AU per-view frame protocol"): make this view's own context
+// current; import this view's snapshot and raygui cursor state; set the
+// viewport to the fixed logical 640x400 (mcui_set_viewport reapplies the
+// required non-shared GL state for the current view context); drain this
+// view's pending input; mcui_frame(dt); mcui_platform_finish_frame (swap +
+// input latch); export snapshot and cursor state back.
 //
 // Drawing is skipped unless the view is on screen: not hidden (nor under a
 // hidden ancestor), attached to a superview and window, the window visible
 // and not miniaturized, and the bounds exactly the fixed logical size with a
 // non-empty visibleRect. Nothing of raylib is
-// initialized while invisible: the shared context, mcui_platform_init and
+// initialized while invisible: the primary context, mcui_platform_init and
 // the per-view MCUI all come into existence on the first visible draw.
 //
 // While visible, a main-runloop repeating Timer (added in the .common mode,
@@ -54,15 +55,18 @@
 // the wheel accumulates; button and key transitions are never dropped.
 // macOS virtual key codes map onto raylib's KeyboardKey constants (the
 // numeric editors' digits, minus, period, %, Enter, Backspace, arrows, tab,
-// Shift and the other text-editing keys), and the event's characters are
-// injected as Unicode codepoints so layout-dependent glyphs reach raygui.
+// Shift and the other text-editing keys), and the event's printable text
+// characters (C0 controls, DEL and AppKit's function-key range excluded)
+// are injected as Unicode codepoints so layout-dependent glyphs reach raygui.
 //
 // The frame's requested raylib cursor is read back after mcui_frame
 // (mcui_platform_mouse_cursor; the request rides each view's CORE
-// snapshot) and mirrored onto the native NSCursor — .operationNotAllowed
-// over the dormant body-mix controls, .arrow otherwise — only by the view
-// currently containing the pointer, restored to .arrow on exit/teardown
-// when that view had actually applied the not-allowed cursor.
+// snapshot) and stored per view. The native NSCursor — .operationNotAllowed
+// over the dormant body-mix controls, .arrow otherwise — is mirrored only
+// by the view currently containing the pointer, reasserted on AppKit
+// cursorUpdate even when the request and owner are unchanged, and restored
+// to .arrow on exit/teardown when that view had actually applied the
+// not-allowed cursor.
 
 import AppKit
 import ChimeraEngine
@@ -390,6 +394,25 @@ private enum MCUIKeyMap {
     }
 }
 
+/// Text codepoints admitted to the shared UI's character queue, mirroring
+/// the standalone GLFW/Cocoa text-input path: only printable text scalars
+/// reach the queue; C0 controls, DEL, and AppKit's function-key range
+/// (NSUpArrowFunctionKey...NSModeSwitchFunctionKey, 0xF700...0xF7FF) do not.
+/// Control keys (Backspace, Delete, Enter, arrows, …) are still delivered
+/// separately as raylib key states through MCUIKeyMap.
+enum MCUITextInput {
+    static func isEnqueuedTextScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let value = scalar.value
+        return value >= 0x20 && value != 0x7F && (value < 0xF700 || value > 0xF7FF)
+    }
+
+    static func enqueuedCodepoints(from characters: String) -> [UInt32] {
+        characters.unicodeScalars.compactMap { scalar in
+            isEnqueuedTextScalar(scalar) ? scalar.value : nil
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pending input events
 // ---------------------------------------------------------------------------
@@ -415,27 +438,35 @@ private enum MCUIPendingInput: Hashable {
 // ---------------------------------------------------------------------------
 
 /// MainActor singleton owning everything process-shared between the views:
-/// the single NSOpenGLContext, the one-time raylib platform init, the
-/// baseline CoreData snapshot new views seed from, the live view count (with
-/// mcui_platform_close after the last view tears down), and the identity of
-/// the view the context is currently bound to (so a switch can reset
-/// raylib's frame clock).
+/// the persistent primary/share NSOpenGLContext, the one-time raylib platform
+/// init, the baseline CoreData snapshot new views seed from, the per-view
+/// permanently attached contexts, and the live view count (with
+/// mcui_platform_close after the last view tears down).
 @MainActor
 private final class MCUIRenderer {
     static let shared = MCUIRenderer()
 
     private var pixelFormat: NSOpenGLPixelFormat?
-    private var context: NSOpenGLContext?
+    /// The primary/share context: current for the one-time raylib init and
+    /// kept alive until the last view tears down so every per-view context can
+    /// share the raylib GL objects. It is never attached to a view and never
+    /// used to draw a frame.
+    private var primaryContext: NSOpenGLContext?
+    /// One permanently view-attached context per live UI view, created with
+    /// the primary's pixel format and share: primary. A view's context is
+    /// never retargeted to another view; it is detached only when that view
+    /// tears down.
+    private var viewContexts: [ObjectIdentifier: NSOpenGLContext] = [:]
     private var platformReady = false
     private var platformFailed = false
+    private var loggedContextFailure = false
     private var baseline: UnsafeMutableRawPointer?
     private var baselineSize = 0
     private var liveViewCount = 0
-    private var presentedView: ObjectIdentifier?
 
     /// The process-global swap callback (registered once per platform init,
     /// re-registered on every re-init): presents by flushing whatever context
-    /// is current — the one this frame drew into. No per-view state, so it
+    /// is current — the drawing view's own context. No per-view state, so it
     /// survives view switches without re-registration (ChimeraUI.h allows
     /// either that or re-registering per view frame).
     private static let swapPresentsCurrentContext: MCUISwapFn = { _ in
@@ -450,6 +481,19 @@ private final class MCUIRenderer {
     /// mcui_core_state_size(): the per-view snapshot buffer size.
     var coreDataSize: Int { mcui_core_state_size() }
 
+    /// Read-only diagnostic for MiniChimeraView's test seam: the identity of
+    /// this view's own attached GL context, or nil when it has no live
+    /// context. Never returns the context itself.
+    func contextIdentity(for view: NSView) -> ObjectIdentifier? {
+        viewContexts[ObjectIdentifier(view)].map { ObjectIdentifier($0) }
+    }
+
+    /// Read-only diagnostic for MiniChimeraView's test seam: true while this
+    /// view's own context exists and remains attached to its drawable.
+    func isContextAttached(to view: NSView) -> Bool {
+        viewContexts[ObjectIdentifier(view)]?.view === view
+    }
+
     /// Seed a new view's snapshot buffer from the platform's baseline.
     func copyBaseline(into destination: UnsafeMutableRawPointer, byteCount: Int) {
         guard let baseline, byteCount > 0 else { return }
@@ -457,10 +501,10 @@ private final class MCUIRenderer {
         destination.copyMemory(from: baseline, byteCount: count)
     }
 
-    /// Lazily create the shared context and run the one-time raylib platform
-    /// init. Called only from a visible view's frame path — never while
-    /// invisible.
-    func ensurePlatform(view: NSView) -> Bool {
+    /// Lazily create the primary/share context and run the one-time raylib
+    /// platform init. Called only from a visible view's frame path — never
+    /// while invisible. Per-view contexts are created later by bind(view:).
+    func ensurePlatform() -> Bool {
         if platformReady { return true }
         if platformFailed { return false }
 
@@ -470,20 +514,19 @@ private final class MCUIRenderer {
             NSLog("MiniChimeraView: NSOpenGLPixelFormat creation failed")
             return false
         }
-        guard let created = NSOpenGLContext(format: format, share: nil) else {
+        guard let primary = NSOpenGLContext(format: format, share: nil) else {
             platformFailed = true
-            NSLog("MiniChimeraView: NSOpenGLContext creation failed")
+            NSLog("MiniChimeraView: primary NSOpenGLContext creation failed")
             return false
         }
         pixelFormat = format
-        context = created
+        primaryContext = primary
 
-        // Attach to the first visible view and make current: the backend
-        // adopts this already-current context in mcui_platform_init, and its
-        // GL proc loader resolves against it.
-        created.view = view
-        created.update()
-        created.makeCurrentContext()
+        // The backend adopts this already-current primary context in
+        // mcui_platform_init, and its GL proc loader resolves against it.
+        // The primary has no drawable; it only initializes raylib's shared
+        // GL objects and stays alive as their share-group owner.
+        primary.makeCurrentContext()
 
         mcui_platform_register_swap(Unmanaged.passUnretained(self).toOpaque(), Self.swapPresentsCurrentContext)
 
@@ -492,6 +535,9 @@ private final class MCUIRenderer {
         guard result == 0 else {
             platformFailed = true
             NSLog("MiniChimeraView: mcui_platform_init failed (graphics device)")
+            NSOpenGLContext.clearCurrentContext()
+            primaryContext = nil
+            pixelFormat = nil
             return false
         }
 
@@ -506,32 +552,47 @@ private final class MCUIRenderer {
         return true
     }
 
-    /// Rebind the shared context to `view` for this frame and make it
-    /// current. Returns `switched` when the presented view changed since the
-    /// last frame, so the caller can reset raylib's frame clock.
-    func bind(view: NSView) -> (bound: Bool, switched: Bool) {
-        guard let context, platformReady else { return (false, false) }
+    /// Make `view`'s own permanently attached context current for this frame.
+    /// The context is created on its first visible frame with the primary's
+    /// pixel format and share: primary, then reused without retargeting until
+    /// the view tears down.
+    func bind(view: NSView) -> Bool {
+        guard platformReady, let primary = primaryContext, let pixelFormat else { return false }
         let identity = ObjectIdentifier(view)
-        let switched = presentedView != identity
-        if context.view !== view {
-            context.clearDrawable()
+        let context: NSOpenGLContext
+        if let existing = viewContexts[identity] {
+            context = existing
+        } else {
+            guard let created = NSOpenGLContext(format: pixelFormat, share: primary) else {
+                if !loggedContextFailure {
+                    loggedContextFailure = true
+                    NSLog("MiniChimeraView: per-view NSOpenGLContext creation failed")
+                }
+                return false
+            }
+            created.view = view
+            created.update()
+            viewContexts[identity] = created
+            context = created
         }
-        context.view = view
         context.update()
         context.makeCurrentContext()
-        presentedView = identity
-        return (true, switched)
+        return true
     }
 
-    /// Drop the binding to a view that is going away (the shared context
-    /// itself survives unless this was the last view).
+    /// Detach the dying view's own context only; the primary/share context
+    /// and every other view's context stay untouched. When this was the last
+    /// live view, the caller follows with unregisterView, which shuts the
+    /// primary/platform down only after this detach has completed.
     func detachView(_ view: NSView) {
         let identity = ObjectIdentifier(view)
-        if let context, context.view === view {
+        guard let context = viewContexts.removeValue(forKey: identity) else { return }
+        if context.view === view {
             context.clearDrawable()
         }
-        if presentedView == identity {
-            presentedView = nil
+        context.view = nil
+        if let current = NSOpenGLContext.current, current === context {
+            NSOpenGLContext.clearCurrentContext()
         }
     }
 
@@ -540,9 +601,15 @@ private final class MCUIRenderer {
         liveViewCount += 1
     }
 
-    /// An MCUI instance was destroyed; close the platform after the last one.
-    func unregisterView() {
-        liveViewCount -= 1
+    /// An MCUI instance was destroyed: detach this view's own GL context
+    /// first, then close the primary/platform after the last one. Detaching
+    /// before the count can reach zero guarantees the dying view's context is
+    /// gone before shutdown makes the primary current and tears raylib down.
+    func unregisterView(_ view: NSView) {
+        detachView(view)
+        if liveViewCount > 0 {
+            liveViewCount -= 1
+        }
         if liveViewCount <= 0 {
             shutdown()
         }
@@ -550,17 +617,22 @@ private final class MCUIRenderer {
 
     private func shutdown() {
         guard platformReady else { return }
-        // rlgl's teardown deletes GL objects: the shared context must be
-        // current when mcui_platform_close runs.
-        if let context {
+        // All views should already have detached their contexts via
+        // unregisterView(_:); clear any stragglers before closing raylib so no
+        // view keeps a drawable into the shared objects' teardown.
+        for (_, context) in viewContexts {
             context.clearDrawable()
-            context.makeCurrentContext()
+            context.view = nil
         }
+        viewContexts.removeAll()
+        // rlgl's teardown deletes the shared GL objects: the primary/share
+        // context must be current when mcui_platform_close runs.
+        primaryContext?.makeCurrentContext()
         mcui_platform_close()
         NSOpenGLContext.clearCurrentContext()
-        context = nil
+        primaryContext = nil
         pixelFormat = nil
-        presentedView = nil
+        loggedContextFailure = false
         if let baseline {
             baseline.deallocate()
             self.baseline = nil
@@ -720,9 +792,16 @@ public final class MiniChimeraView: NSView {
         if let trackingArea {
             removeTrackingArea(trackingArea)
         }
+        // .cursorUpdate lets AppKit ask this view to install its requested
+        // cursor instead of leaving the host/default arrow in place;
+        // .enabledDuringMouseDrag keeps enter/exit/moved tracking live while a
+        // button is held.
         let area = NSTrackingArea(
             rect: NSRect(origin: .zero, size: MCUIFixedSize.size),
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
+            options: [
+                .mouseEnteredAndExited, .mouseMoved, .enabledDuringMouseDrag,
+                .cursorUpdate, .activeInActiveApp, .inVisibleRect,
+            ],
             owner: self,
             userInfo: nil)
         addTrackingArea(area)
@@ -743,8 +822,8 @@ public final class MiniChimeraView: NSView {
 
     /// Fully on screen and exactly the fixed logical size? Everything the
     /// frame path does is gated on this — including the lazy creation of the
-    /// shared context, the platform init and the MCUI (nothing of raylib
-    /// exists while invisible).
+    /// primary/share context, the platform init and the MCUI (nothing of
+    /// raylib exists while invisible).
     private var isRenderable: Bool {
         guard !isTornDown else { return false }
         guard let window, window.isVisible, !window.isMiniaturized else { return false }
@@ -989,6 +1068,17 @@ public final class MiniChimeraView: NSView {
         restoreCursorOnExit()
     }
 
+    public override func cursorUpdate(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        notePointerPosition(point)
+        guard pointerInside else { return }
+        // AppKit invokes cursorUpdate when it installs the cursor for this
+        // tracking area and may already have reset it to the host/default
+        // arrow. Reassert this view's stored request even when ownership and
+        // value are unchanged (the steady per-frame path skips that set).
+        applyNativeCursor(forRaylibCursor: requestedCursor, force: true)
+    }
+
     private func recordMouseButtonEvent(_ event: NSEvent) {
         enqueueMousePosition(event)
         let buttonNumber = event.buttonNumber
@@ -1009,7 +1099,22 @@ public final class MiniChimeraView: NSView {
         // coordinates; values may leave the bounds during drags, which is
         // exactly the GLFW behaviour the backend mirrors.
         let point = convert(event.locationInWindow, from: nil)
+        notePointerPosition(point)
         pendingMousePosition = SIMD2(Float(point.x), Float(point.y))
+    }
+
+    /// Track pointer containment from actual flipped view coordinates rather
+    /// than only tracking enter/exit: a host can insert the view under the
+    /// pointer or miss an enter transition, and drags can leave and re-enter
+    /// the bounds. Leaving by coordinates also gives up this view's cursor
+    /// claim.
+    private func notePointerPosition(_ point: NSPoint) {
+        if bounds.contains(point) {
+            pointerInside = true
+        } else if pointerInside {
+            pointerInside = false
+            restoreCursorOnExit()
+        }
     }
 
     public override func scrollWheel(with event: NSEvent) {
@@ -1055,11 +1160,14 @@ public final class MiniChimeraView: NSView {
                 enqueueKey(raylibKey, down: true)
             }
             // Layout-correct glyphs (digits, '%', punctuation, letters) ride
-            // the character queue; repeats type again. raygui ignores
-            // control codepoints, so injection is unconditional.
+            // the character queue; repeats type again. Only printable text
+            // codepoints are injected, matching GLFW's Cocoa text path: C0
+            // controls, DEL (Backspace's event.characters is U+007F), and
+            // AppKit's function-key range are excluded so they cannot reach
+            // raygui's character input alongside their key states.
             if let characters = event.characters {
-                for scalar in characters.unicodeScalars {
-                    enqueueCharacter(scalar.value)
+                for codepoint in MCUITextInput.enqueuedCodepoints(from: characters) {
+                    enqueueCharacter(codepoint)
                 }
             }
         } else if let raylibKey {
@@ -1215,11 +1323,16 @@ public final class MiniChimeraView: NSView {
     /// memory would fight the new owner's cursor.
     private static weak var cursorOwner: MiniChimeraView?
     private static var ownedCursor: AppliedCursor = .none
-    /// True while the pointer is inside this view (AppKit tracking area).
-    /// Only a view containing the pointer may apply a cursor: with several
-    /// views visible, a background view would fight the hovered view's
-    /// request.
+    /// True while the pointer is inside this view (AppKit tracking area and
+    /// event coordinates). Only a view containing the pointer may apply a
+    /// cursor: with several views visible, a background view would fight the
+    /// hovered view's request.
     private var pointerInside = false
+    /// Latest raylib cursor request read back after this view's mcui_frame.
+    /// Stored per view so cursorUpdate re-applies this view's request without
+    /// reading the process-global CORE, which may hold another view's live
+    /// state.
+    private var requestedCursor: Int32 = 0 // raylib MOUSE_CURSOR_DEFAULT
 
     /// Map the frame's requested raylib cursor onto the native one:
     /// .operationNotAllowed for MOUSE_CURSOR_NOT_ALLOWED, .arrow for
@@ -1228,24 +1341,37 @@ public final class MiniChimeraView: NSView {
         cursor == Self.raylibCursorNotAllowed ? .operationNotAllowed : .arrow
     }
 
+    /// Install the native cursor for this view and claim process-wide
+    /// ownership. With `force` false the set is skipped while this view
+    /// already owns the same value, so a steady hovered frame is a no-op and
+    /// a takeover always re-applies. With `force` true (cursorUpdate) the set
+    /// runs even when this view already owns that value, because AppKit may
+    /// have reset the cursor itself before calling the view.
+    private func applyNativeCursor(forRaylibCursor cursor: Int32, force: Bool) {
+        let wanted: AppliedCursor =
+            cursor == Self.raylibCursorNotAllowed ? .operationNotAllowed : .arrow
+        if !force, Self.cursorOwner === self, Self.ownedCursor == wanted { return }
+        Self.nativeCursor(forRaylibCursor: cursor).set()
+        Self.cursorOwner = self
+        Self.ownedCursor = wanted
+    }
+
     /// Mirror the frame's requested raylib cursor — read back through
     /// mcui_platform_mouse_cursor() right after mcui_frame, while this
     /// view's CORE snapshot (which carries the cursor request) is live —
-    /// onto the native cursor. Only the view containing the pointer
-    /// applies anything, and every application claims the process-wide
-    /// ownership — even when it re-applies the exact value a stale owner
-    /// left behind. The set() is skipped only while this view still owns
-    /// the cursor with the same request, so a steady hovered frame is a
-    /// no-op while a takeover always re-applies.
+    /// onto the native cursor. The request is stored per view even while the
+    /// pointer is outside so cursorUpdate always has this view's latest
+    /// value. Only the view containing the pointer applies anything, and
+    /// every application claims the process-wide ownership — even when it
+    /// re-applies the exact value a stale owner left behind. On these frame
+    /// calls the set() is skipped while this view still owns the cursor with
+    /// the same request, so a steady hovered frame is a no-op while a
+    /// takeover always re-applies; cursorUpdate uses force to reassert.
     private func applyRequestedCursor() {
-        guard pointerInside else { return }
         let requested = mcui_platform_mouse_cursor()
-        let wanted: AppliedCursor =
-            requested == Self.raylibCursorNotAllowed ? .operationNotAllowed : .arrow
-        if Self.cursorOwner === self, Self.ownedCursor == wanted { return }
-        Self.nativeCursor(forRaylibCursor: requested).set()
-        Self.cursorOwner = self
-        Self.ownedCursor = wanted
+        requestedCursor = requested
+        guard pointerInside else { return }
+        applyNativeCursor(forRaylibCursor: requested, force: false)
     }
 
     /// The pointer left this view (or the view went away): undo this
@@ -1324,7 +1450,7 @@ public final class MiniChimeraView: NSView {
             syncVisibilityState()
             return
         }
-        guard MCUIRenderer.shared.ensurePlatform(view: self) else {
+        guard MCUIRenderer.shared.ensurePlatform() else {
             stopFrameTimer()
             return
         }
@@ -1333,8 +1459,7 @@ public final class MiniChimeraView: NSView {
             return
         }
         guard let ui else { return }
-        let (bound, switched) = MCUIRenderer.shared.bind(view: self)
-        guard bound, let coreSnapshot else { return }
+        guard MCUIRenderer.shared.bind(view: self), let coreSnapshot else { return }
 
         // This view's snapshot becomes the live CORE state; the live title,
         // base path and drop-file pointers are preserved by the backend.
@@ -1345,9 +1470,11 @@ public final class MiniChimeraView: NSView {
             return
         }
         restoreCursorState()
-        if switched {
+        // Reset raylib's frame clock only when this view resumes (no previous
+        // frame timestamp: first frame or after hide), never merely because
+        // another view's frame interleaved with this view's own cadence.
+        if lastFrameTime == nil {
             mcui_reset_frame_time()
-            lastFrameTime = nil
         }
         mcui_set_viewport(Int32(MCUIFixedSize.size.width), Int32(MCUIFixedSize.size.height))
 
@@ -1434,12 +1561,34 @@ public final class MiniChimeraView: NSView {
         }
     }
 
+    // ---- read-only test seams ----
+
+    /// Identity of this view's own permanently attached GL context, or nil
+    /// before its first frame / after teardown. Returns identity only, never
+    /// the renderer or its mutable state.
+    var diagnosticGLContextIdentity: ObjectIdentifier? {
+        MCUIRenderer.shared.contextIdentity(for: self)
+    }
+
+    /// True while this view's own GL context exists and is still attached to
+    /// this view's drawable.
+    var diagnosticGLContextIsAttached: Bool {
+        MCUIRenderer.shared.isContextAttached(to: self)
+    }
+
+    /// The raylib KeyboardKey mapped for a macOS virtual key code, or nil
+    /// when unmapped. Pure read-only mapping diagnostic.
+    static func diagnosticRaylibKey(forMacKeyCode keyCode: UInt16) -> Int32? {
+        MCUIKeyMap.raylibKey(forMacKeyCode: keyCode)
+    }
+
     // ---- teardown ----
 
     /// Tear the view's ChimeraUI state down: stop the timer, remove the
-    /// window observers, cancel and destroy the MCUI, release the retained
-    /// host context, free the snapshot, and close the shared platform after
-    /// the last view. Idempotent, and the view is single-use afterwards.
+    /// window observers, cancel and destroy the MCUI, detach this view's own
+    /// GL context, release the retained host context, free the snapshot, and
+    /// close the primary/platform after the last view. Idempotent, and the
+    /// view is single-use afterwards.
     private func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
@@ -1459,10 +1608,16 @@ public final class MiniChimeraView: NSView {
             mcui_destroy(ui)
             self.ui = nil
         }
+        // Detach this view's own GL context before unregistering: if this is
+        // the last live view, unregisterView calls shutdown() (which makes the
+        // primary current and closes raylib) and must not run while the dying
+        // view still owns a view-attached context. detachView is idempotent;
+        // unregisterView(_:) also detaches first to preserve this invariant.
+        MCUIRenderer.shared.detachView(self)
         if let hostContext {
             Unmanaged<AnyObject>.fromOpaque(hostContext).release()
             self.hostContext = nil
-            MCUIRenderer.shared.unregisterView()
+            MCUIRenderer.shared.unregisterView(self)
         }
         if let coreSnapshot {
             coreSnapshot.deallocate()
@@ -1476,7 +1631,5 @@ public final class MiniChimeraView: NSView {
         pendingCursorTransitions.removeAll(keepingCapacity: true)
         trackedButtonsDown.removeAll()
         trackedKeysDown.removeAll()
-
-        MCUIRenderer.shared.detachView(self)
     }
 }

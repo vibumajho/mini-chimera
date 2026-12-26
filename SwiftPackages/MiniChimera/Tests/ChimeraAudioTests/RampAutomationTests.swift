@@ -63,6 +63,64 @@ final class RampAutomationTests: XCTestCase {
                        "the end value is mirrored once the ramp ends")
     }
 
+    // MARK: pronunciation ramps are stepped and quantize their end
+
+    /// A pronunciation ramp never sweeps through intermediate rows: a
+    /// fractional (host-sliced) end value quantizes — clamp 0...98,
+    /// round half away from zero — and the nearest row selects exactly
+    /// at the ramp's end. Mid-ramp the selection and the mirror keep
+    /// the previous row (nothing applies at the start, nothing in
+    /// between), and the end applies the exact quantized index.
+    func testPronunciationRampIsSteppedAndQuantizesItsEndIndex() {
+        let engine = makeEngine()
+        var time: AUEventSampleTime = 0
+        XCTAssertEqual(engine.selected, .aa, "the fresh selection")
+
+        // A fractional end target just below 28 queues (never a silent
+        // drop) and selects /p/ at the ramp's end.
+        XCTAssertTrue(engine.scheduleRampEvent(address: ChimeraAudioAddress.pronunciation,
+                                               startValue: 0, endValue: 27.6,
+                                               durationInFrames: 256, offsetSampleFrame: 0))
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, 0,
+                       "scheduling a ramp mirrors no end value early")
+        _ = Driver.render(engine, frames: 128, timestamp: &time)
+        XCTAssertEqual(engine.selected, .aa, "mid-ramp no intermediate row has applied")
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, 0,
+                       "mid-ramp the mirror keeps the previous row")
+
+        // The end applies the exact quantized index.
+        _ = Driver.render(engine, frames: 256, timestamp: &time)
+        XCTAssertEqual(engine.selected, .p, "27.6 quantizes to /p/ (row 28) at the ramp's end")
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.p.rawValue))
+
+        // The tie and the immediate Float neighbors of 28 all land on
+        // /p/ as well.
+        let neighbors: [AUValue] = [27.5,
+                                    AUValue(Pronunciation.p.rawValue).nextDown,
+                                    AUValue(Pronunciation.p.rawValue).nextUp]
+        for end in neighbors {
+            XCTAssertTrue(engine.scheduleRampEvent(address: ChimeraAudioAddress.pronunciation,
+                                                   startValue: 0, endValue: end,
+                                                   durationInFrames: 64, offsetSampleFrame: 0))
+            _ = Driver.render(engine, frames: 64, timestamp: &time)
+            XCTAssertEqual(engine.selected, .p, "ramp end \(end) must quantize to /p/")
+            XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.p.rawValue),
+                           "mirror after ramp end \(end)")
+        }
+
+        // Out-of-range ends clamp to the end rows before queueing.
+        XCTAssertTrue(engine.scheduleRampEvent(address: ChimeraAudioAddress.pronunciation,
+                                               startValue: 0, endValue: 500,
+                                               durationInFrames: 64, offsetSampleFrame: 0))
+        _ = Driver.render(engine, frames: 64, timestamp: &time)
+        XCTAssertEqual(engine.selected, Pronunciation.allCases[98], "500 clamps to row 98")
+        XCTAssertTrue(engine.scheduleRampEvent(address: ChimeraAudioAddress.pronunciation,
+                                               startValue: 0, endValue: -9,
+                                               durationInFrames: 64, offsetSampleFrame: 0))
+        _ = Driver.render(engine, frames: 64, timestamp: &time)
+        XCTAssertEqual(engine.selected, .aa, "-9 clamps to row 0")
+    }
+
     // MARK: across blocks
 
     /// A ramp crossing two block boundaries continues on exactly the same

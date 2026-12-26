@@ -704,6 +704,29 @@ void mcui_reset_frame_time(void)
 // the orthographic projection; rlSetFramebufferWidth/Height() pin rlgl's
 // framebuffer size (its scissor and projection math). screenScale stays
 // identity: the host injects view coordinates 1:1.
+//
+// Per-view GL server state: each AU view renders through its own
+// NSOpenGLContext (sharing GL objects with the process's primary context).
+// OpenGL server state — enable bits, blend func, depth func, cull mode,
+// clear values — is PER-CONTEXT, not per-object: sharing contexts share
+// objects (textures/shaders/VBOs/VAOs), never this state. rlglInit()
+// established it once (in whichever context was current at init), and
+// rlgl's draw path (rlDrawRenderBatch) re-establishes only object bindings,
+// uniforms and per-draw texture binds — it RELIES on the init-time server
+// state staying as initialized (rlgl.h rlglInit's "Initialize OpenGL
+// default states" block). A newly created shared context starts from
+// OpenGL defaults (blending OFF, culling OFF, blend func GL_ONE/GL_ZERO),
+// so every retarget re-asserts that init state here, right after the host
+// made this view's context current. Mirrors rlglInit() exactly minus what
+// the per-frame path already covers: ClearBackground() re-sets the clear
+// color and clears color+depth before any draw, and blend equation stays
+// at its GL default (GL_FUNC_ADD; nothing in rlglInit or the UI's default
+// batch path ever changes it). Raw glBlendFunc — NOT rlSetBlendMode(
+// RL_BLEND_ALPHA): that call is CPU-cache-gated (it issues nothing when
+// the shared CPU cache already says ALPHA, which it does from zero-init
+// because RL_BLEND_ALPHA == 0) and would leave a fresh per-view context
+// blending-disabled. The cache stays valid: it describes exactly the
+// state every view context now holds.
 void mcui_set_viewport(int width, int height)
 {
     if ((width <= 0) || (height <= 0) || !CORE.Window.ready) return;
@@ -720,6 +743,20 @@ void mcui_set_viewport(int width, int height)
 
     rlSetFramebufferWidth(width);
     rlSetFramebufferHeight(height);
+
+    // Re-assert rlglInit()'s per-context default state (rlgl.h, same TU)
+    // in the current view's context (see the comment above).
+    glDepthFunc(GL_LEQUAL);                                 // Depth testing type
+    glDisable(GL_DEPTH_TEST);                               // Depth testing off (2D)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);      // Alpha blending func
+    glEnable(GL_BLEND);                                     // Blending on
+    glCullFace(GL_BACK);                                    // Cull the back face
+    glFrontFace(GL_CCW);                                    // Front faces are CCW
+    glEnable(GL_CULL_FACE);                                 // Backface culling on
+#if defined(GRAPHICS_API_OPENGL_33)
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);                 // Seamless cubemaps
+#endif
+    glClearDepth(1.0f);                                     // Clear depth value
 }
 
 //----------------------------------------------------------------------------------

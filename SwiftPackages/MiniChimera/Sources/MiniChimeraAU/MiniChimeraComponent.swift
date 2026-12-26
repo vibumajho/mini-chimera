@@ -682,10 +682,14 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     /// consistent with scheduleParameters); a non-finite value for a
     /// valid address is a value error. Finite out-of-range values clamp
     /// to the definition's range (the accepted target is what the mirror
-    /// shows). The pronunciation address takes an exact raw catalog
-    /// index: a fractional or out-of-range value is a parameter-value
-    /// error before the ring (the engine's own schedule validation
-    /// repeats the exact checks).
+    /// shows). The pronunciation address runs the canonical automation
+    /// quantization (`Pronunciation.quantizedAutomationValue`: clamp
+    /// `0...98`, round half away from zero — exact integers pass
+    /// through, values immediately below or above an index select that
+    /// index): the quantized index queues and is what GetParameter and
+    /// the mirror show, so a host's automation value, the plugin UI and
+    /// the sounding phoneme always agree; only a non-finite
+    /// pronunciation value is refused.
     func setParameter(id: AudioUnitParameterID, scope: AudioUnitScope, element: AudioUnitElement,
                       value: AudioUnitParameterValue, bufferOffset: UInt32) -> OSStatus {
         guard scope == kAudioUnitScope_Global, element == 0 else { return kAudioUnitErr_InvalidScope }
@@ -693,17 +697,16 @@ public final class MiniChimeraComponent: @unchecked Sendable {
             return kAudioUnitErr_InvalidParameter
         }
         guard value.isFinite else { return kAudioUnitErr_InvalidParameterValue }
-        // The pronunciation address takes an exact raw catalog index: a
-        // fractional or out-of-range value is a parameter-value error
-        // before the ring (the engine's own schedule validation repeats
-        // the check).
+        // The pronunciation address quantizes to the nearest catalog row
+        // (nil only for the non-finite values already refused above).
+        var accepted = value
         if id == MiniChimeraParameterCatalog.pronunciationAddress {
-            guard value >= 0, value <= MiniChimeraParameterCatalog.pronunciation.maxValue,
-                  value.rounded(.towardZero) == value else {
+            guard let quantized = Pronunciation.quantizedAutomationValue(value) else {
                 return kAudioUnitErr_InvalidParameterValue
             }
+            accepted = quantized
         }
-        guard engine.scheduleParameterEvent(address: AUParameterAddress(id), value: value,
+        guard engine.scheduleParameterEvent(address: AUParameterAddress(id), value: accepted,
                                             offsetSampleFrame: bufferOffset) else {
             return kAudioUnitErr_CannotDoInCurrentContext
         }
@@ -716,15 +719,23 @@ public final class MiniChimeraComponent: @unchecked Sendable {
     /// beginning at `startBufferOffset` — the value interpolates linearly
     /// from `startValue` to `endValue` across `durationInFrames` frames
     /// (the master gain per output sample, engine parameters on the
-    /// kernel's ramp-anchored grid, a pronunciation ramp's end index at
-    /// its end), continuing exactly across render blocks, with nothing
+    /// kernel's ramp-anchored grid, a pronunciation ramp stepped — its
+    /// quantized end index selects exactly at its end and no
+    /// intermediate row ever applies while it runs), continuing exactly
+    /// across render blocks, with nothing
     /// mirrored before the ramp actually runs. A ramped event with a
     /// zero duration is an immediate set of `endValue` at
-    /// `startBufferOffset`. The pronunciation address takes an exact raw
-    /// catalog index on both paths: a fractional or out-of-range
-    /// immediate value or ramp end is a parameter-value error before the
-    /// ring (the engine's own schedule validation repeats the exact
-    /// checks).
+    /// `startBufferOffset`. The pronunciation address runs the canonical
+    /// automation quantization on both paths
+    /// (`Pronunciation.quantizedAutomationValue`: clamp `0...98`, round
+    /// half away from zero — exact integers pass through, values
+    /// immediately below or above an index select that index): the
+    /// quantized immediate value or quantized ramp end is what queues
+    /// and what GetParameter and the mirror show, so a host's automation
+    /// value, the plugin UI and the sounding phoneme always agree; only
+    /// a non-finite pronunciation value or ramp end is refused (a
+    /// ramp's start value is never applied, so only its finiteness is
+    /// required there).
     func scheduleParameters(events: UnsafePointer<AudioUnitParameterEvent>, count: UInt32) -> OSStatus {
         guard count > 0 else { return noErr }
         for index in 0..<Int(count) {
@@ -739,19 +750,17 @@ public final class MiniChimeraComponent: @unchecked Sendable {
                 let value = event.eventValues.immediate.value
                 let offset = event.eventValues.immediate.bufferOffset
                 guard value.isFinite else { return kAudioUnitErr_InvalidParameterValue }
-                // The pronunciation address takes an exact raw catalog
-                // index on the immediate path too, exactly like the
-                // setParameter and ramp paths: a fractional or
-                // out-of-range value is a parameter-value error before
-                // the ring (the engine's own schedule validation repeats
-                // the exact checks).
+                // The pronunciation address quantizes to the nearest
+                // catalog row (nil only for the non-finite values
+                // already refused above).
+                var accepted = value
                 if event.parameter == MiniChimeraParameterCatalog.pronunciationAddress {
-                    guard value >= 0, value <= MiniChimeraParameterCatalog.pronunciation.maxValue,
-                          value.rounded(.towardZero) == value else {
+                    guard let quantized = Pronunciation.quantizedAutomationValue(value) else {
                         return kAudioUnitErr_InvalidParameterValue
                     }
+                    accepted = quantized
                 }
-                guard engine.scheduleParameterEvent(address: AUParameterAddress(event.parameter), value: value,
+                guard engine.scheduleParameterEvent(address: AUParameterAddress(event.parameter), value: accepted,
                                                     offsetSampleFrame: offset) else {
                     return kAudioUnitErr_CannotDoInCurrentContext
                 }
@@ -760,19 +769,20 @@ public final class MiniChimeraComponent: @unchecked Sendable {
                 guard ramp.startValue.isFinite, ramp.endValue.isFinite else {
                     return kAudioUnitErr_InvalidParameterValue
                 }
-                // The pronunciation address takes an exact raw end index
-                // (the ramp selects it at its end); its start value is
-                // never applied, so only finiteness is required there.
+                // The pronunciation end value quantizes to the nearest
+                // catalog row before queueing (the ramp selects it at
+                // its end); its start value is never applied, so only
+                // its finiteness is required there.
+                var acceptedEnd = ramp.endValue
                 if event.parameter == MiniChimeraParameterCatalog.pronunciationAddress {
-                    guard ramp.endValue >= 0,
-                          ramp.endValue <= MiniChimeraParameterCatalog.pronunciation.maxValue,
-                          ramp.endValue.rounded(.towardZero) == ramp.endValue else {
+                    guard let quantized = Pronunciation.quantizedAutomationValue(ramp.endValue) else {
                         return kAudioUnitErr_InvalidParameterValue
                     }
+                    acceptedEnd = quantized
                 }
                 guard engine.scheduleRampEvent(address: AUParameterAddress(event.parameter),
                                                startValue: ramp.startValue,
-                                               endValue: ramp.endValue,
+                                               endValue: acceptedEnd,
                                                durationInFrames: AUAudioFrameCount(max(0, Int(ramp.durationInFrames))),
                                                offsetSampleFrame: AUAudioFrameCount(max(0, Int(ramp.startBufferOffset)))) else {
                     return kAudioUnitErr_CannotDoInCurrentContext
@@ -1125,7 +1135,15 @@ public final class MiniChimeraComponent: @unchecked Sendable {
         flags.insert(.flag_IsWritable)
         flags.insert(.flag_HasCFNameString)
         flags.insert(.flag_CFNameRelease)
-        flags.insert(.flag_CanRamp)
+        // The ramp flag is for continuous parameters only: the
+        // pronunciation parameter is a discrete 99-entry indexed menu,
+        // and a CanRamp advertisement invites hosts to interpolate
+        // through (or deliver fractional values for) a selection that
+        // has no intermediate rows. The 29 engine parameters and the
+        // master gain keep it.
+        if definition.unit != .indexed {
+            flags.insert(.flag_CanRamp)
+        }
         if definition.unit == .customUnit, let unitName = definition.unitName {
             info.unitName = Unmanaged.passRetained(unitName as CFString)
         }

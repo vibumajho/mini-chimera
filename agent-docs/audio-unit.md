@@ -47,7 +47,10 @@ The standalone UI remains independent and runs directly:
   of saved state. Version 1 states are rejected; no backward-compatibility
   path or dictionary state remains.
 - UI edits emit parameter-specific AU value-change and begin/end-gesture events,
-  including discrete pronunciation selections. Ramped automation interpolates
+  including discrete pronunciation selections. Pronunciation is indexed and does
+  not advertise ramping; finite host automation values clamp and round to the
+  nearest catalog row, while legacy pronunciation ramps stay stepped and apply
+  their quantized target at the end. Continuous-parameter ramps interpolate
   across blocks; engine parameters use a 32-frame control grid and master gain
   is per-sample. `PresentPreset` reports Default only when the patch actually
   matches it, and Custom otherwise. The pitch display follows the actual note,
@@ -56,10 +59,11 @@ The standalone UI remains independent and runs directly:
   zero for the fixed-Male engine. Their inert commands do not disturb an active
   phoneme or clear audio history.
 - `gui/src/ui.zig` is shared by standalone and component contexts. The AppKit
-  host uses one main-thread OpenGL context, per-view input/renderer snapshots,
-  and lazy initialization. Hidden, detached, miniaturized, or empty-visibility
-  views do not initialize or draw. Hiding a view cancels only its local preview;
-  host MIDI and audio continue. Multiple visible views are supported.
+  host uses per-view OpenGL contexts in one shared object group, per-view
+  input/renderer snapshots, and lazy initialization. Hidden, detached,
+  miniaturized, or empty-visibility views do not initialize or draw. Hiding a
+  view cancels only its local preview; host MIDI and audio continue. Multiple
+  visible views are supported without retargeting a context between windows.
 
 ## MIDI and pronunciation
 
@@ -90,26 +94,31 @@ the sequenced-note stack and never opens an audio device in the component.
 ## Verification snapshot
 
 - `just build` and `just au` passed. No interactive startup, listening test, or
-  Logic Pro recording test was performed in this round.
+  Logic Pro recording/playback test was performed in this round.
 - `just test`: 16/16 engine scenarios, 3756/3756 checks, 4.74 s wall time.
-  The exhaustive `catalog99` scenario took 0.01 s and `play99` took 3.72 s;
-  the slowest scenario was `determinism` at 4.71 s, and every scenario stayed
+  The exhaustive `catalog99` scenario took 0.01 s and `play99` took 3.74 s;
+  the slowest scenario was `determinism` at 4.72 s, and every scenario stayed
   below the runner's 20 s timeout.
 - `just test-virtual-midi`: 22/22 standalone protocol/parser/queue/voicing,
   parameter-CC, pronunciation-output, and preview-output scenarios, 535/535
   checks in 0.03 s, plus 100/100 real-engine integration checks covering audible
   ordinary notes, preview echo suppression, initial-phoneme replay, and timed
-  preview phases. The combined recipe took 2.17 s wall time, including its build.
+  preview phases. The combined recipe took 2.60 s wall time, including its build.
 - `just test-bridge`: 7/7 bridge scenarios, 248/248 checks, including
-  concurrent queue and snapshot checks, 0.01 s runner wall time.
-- `just test-swift`: 259/259 tests, including dictionary-based NRPN,
+  concurrent queue and snapshot checks, 0.03 s runner wall time.
+- `zig build test-ui-gesture`: 16/16 checks prove mouse-down begins before the
+  first value, one slider engagement stays in one bracket through release, and
+  cancellation/re-bracketing remains paired. The binary takes about 0.006 s.
+- `just test-swift`: 275/275 tests, including dictionary-based NRPN,
   all-99-row C/Swift canonical-ID and wire-value checks, dictionary removal,
   explicit non-MPE metadata, version-2 state, fixed-Male normalization across
-  producer and restored-state paths, resampling, ramped automation, parameter
+  producer and restored-state paths, resampling, continuous and stepped
+  automation, consistent fractional-pronunciation quantization, parameter
   gestures, mid-note phoneme transitions, component callbacks, event-list MIDI,
   preview-note conversion and cleanup, transport refusal recovery, host protocol
-  negotiation, and two visible views followed by a hidden stop check. The final
-  parallel validation took 2.27 s wall time. The
+  negotiation, AU text input, and two continuously rendering per-view OpenGL
+  contexts followed by first-view teardown and a hidden stop check. The final
+  parallel validation took 2.87 s wall time. The
   SwiftPM package root is `SwiftPackages/MiniChimera/` (`swift test --package-path
   SwiftPackages/MiniChimera`, native build system — the toolchain's default
   swiftbuild system would hoist the manifest to a workspace root and build
@@ -117,7 +126,7 @@ the sequenced-note stack and never opens an audio device in the component.
 - `just test-component-host`: 94/94 checks through the real built component and
   Core Audio APIs, including IPA and ARPAbet dictionary NRPN input, audible
   notes, no MIDI echo, version-2 state restore, host protocol negotiation,
-  and Cocoa UI discovery. The host scenario took 0.32 s. No installation was needed.
+  and Cocoa UI discovery. The host scenario took 0.31 s. No installation was needed.
 - A temporary CoreMIDI smoke executable created the standalone destination and
   source, sent note-on/off through the source, and disposed them successfully
   in 0.34 s. It was built outside the repository and required no MIDI hardware.

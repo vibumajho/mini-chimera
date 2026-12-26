@@ -457,12 +457,16 @@ extension ChimeraRenderEngine {
     /// Engine parameter addresses `0...28` clamp to their static ranges —
     /// the GENDER/AGE addresses normalize every finite value to 0 (the
     /// fixed-male body mix), so a scheduled body write is always the
-    /// inert same-value 0; the pronunciation address accepts an exact raw
-    /// `Pronunciation`
-    /// index `0...98` and mirrors the selection (a consistent generation
-    /// bump preserving the started bit); the master gain address clamps
-    /// to `0...2`. Non-finite values, a non-exact pronunciation index
-    /// and unknown addresses are refused without queueing.
+    /// inert same-value 0; the pronunciation address runs the canonical
+    /// automation quantization (`Pronunciation.quantizedAutomationValue`:
+    /// clamp `0...98`, round half away from zero — exact integers pass
+    /// through) and the quantized index is what queues and what the
+    /// mirror shows, so automation, GetParameter and the selection can
+    /// never disagree; the master gain address clamps to `0...2`.
+    /// Non-finite values and unknown addresses are refused without
+    /// queueing. The pronunciation mirror write happens only after the
+    /// queue accepted the event: a full-ring refusal leaves the mirror
+    /// (and so GetParameter and the UI) untouched.
     @discardableResult
     public func scheduleParameterEvent(address: AUParameterAddress, value: AUValue,
                                        offsetSampleFrame: AUAudioFrameCount) -> Bool {
@@ -475,14 +479,16 @@ extension ChimeraRenderEngine {
                                                             offsetSampleFrame: offsetSampleFrame))
         }
         if address == ChimeraAudioAddress.pronunciation {
-            // The exact raw index only — the AUv2 shim's precise path.
-            guard value.isFinite, value >= 0, value <= AUValue(ChimeraAudioAddress.pronunciationCount - 1),
-                  value.rounded(.towardZero) == value,
-                  let phoneme = Pronunciation(rawValue: UInt8(value)) else { return false }
-            optimisticallySelect(phoneme)
-            return pushScheduled(ChimeraAudioScheduledEvent(parameterAddress: address,
-                                                            value: value,
-                                                            offsetSampleFrame: offsetSampleFrame))
+            // The canonical automation quantization (nil only for a
+            // non-finite value); the quantized integral index queues.
+            guard let quantized = Pronunciation.quantizedAutomationValue(value) else { return false }
+            guard pushScheduled(ChimeraAudioScheduledEvent(parameterAddress: address,
+                                                           value: quantized,
+                                                           offsetSampleFrame: offsetSampleFrame)) else {
+                return false // a full ring refuses: the mirror must not move
+            }
+            optimisticallySelect(Pronunciation(rawValue: UInt8(quantized))!)
+            return true
         }
         if address == ChimeraAudioAddress.masterGain {
             guard value.isFinite else { return false }
@@ -522,10 +528,17 @@ extension ChimeraRenderEngine {
     /// the whole ramp then stays inside the range, and the GENDER/AGE
     /// ends (and starts) normalize to 0 (fixed male), so a body ramp is
     /// a constant-0 line — the master gain
-    /// clamps to `0...2`, and the pronunciation address accepts an exact
-    /// raw `Pronunciation` index `0...98` as its end value, applied at
-    /// the ramp's end. Non-finite values, a non-exact pronunciation end
-    /// index and unknown addresses are refused without queueing.
+    /// clamps to `0...2`, and the pronunciation address runs the
+    /// canonical automation quantization on its end value
+    /// (`Pronunciation.quantizedAutomationValue`: clamp `0...98`, round
+    /// half away from zero — exact integers pass through), applied at
+    /// the ramp's end; the quantized index is what queues. The start
+    /// value is never applied (a pronunciation ramp selects at its
+    /// end), and the ramp is deliberately stepped: no intermediate
+    /// catalog row ever applies while it runs — a selection has no
+    /// in-between rows, so a host's sliced fractional ramp targets all
+    /// land on one nearest row at the segment's end. Non-finite values
+    /// and unknown addresses are refused without queueing.
     @discardableResult
     public func scheduleRampEvent(address: AUParameterAddress,
                                   startValue: AUValue,
@@ -549,14 +562,13 @@ extension ChimeraRenderEngine {
                                                             offsetSampleFrame: offsetSampleFrame))
         }
         if address == ChimeraAudioAddress.pronunciation {
-            // The exact raw end index only; the start value is never
-            // applied (a pronunciation ramp selects at its end).
-            guard endValue >= 0, endValue <= AUValue(ChimeraAudioAddress.pronunciationCount - 1),
-                  endValue.rounded(.towardZero) == endValue,
-                  Pronunciation(rawValue: UInt8(endValue)) != nil else { return false }
+            // The canonical automation quantization of the end target
+            // (nil only for a non-finite value); the start value is
+            // never applied (a pronunciation ramp selects at its end).
+            guard let quantizedEnd = Pronunciation.quantizedAutomationValue(endValue) else { return false }
             return pushScheduled(ChimeraAudioScheduledEvent(parameterAddress: address,
                                                             startValue: startValue,
-                                                            endValue: endValue,
+                                                            endValue: quantizedEnd,
                                                             durationInFrames: durationInFrames,
                                                             offsetSampleFrame: offsetSampleFrame))
         }

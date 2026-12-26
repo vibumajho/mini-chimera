@@ -31,10 +31,12 @@
  *     called once per process (it is the raylib InitWindow; GL extensions
  *     load through the already-current host NSOpenGLContext).
  *   - All renderer globals (rlgl batch state, the default font and
- *     textures) are shared by design and main-thread serialized. A host may
- *     show several views: each view gets its own MCUI instance and its own
- *     CoreData + raygui cursor-state snapshot (see the per-view protocol
- *     below); nothing else is per-view.
+ *     textures) are shared by design and main-thread serialized. GL
+ *     server state is the exception: it is per-context, so every view's
+ *     context gets rlglInit's defaults re-asserted by mcui_set_viewport
+ *     (see below). A host may show several views: each view gets its own
+ *     MCUI instance and its own CoreData + raygui cursor-state snapshot
+ *     (see the per-view protocol below); nothing else is per-view.
  *
  * AU per-view frame protocol (all main thread):
  *
@@ -138,14 +140,17 @@ typedef struct MCUIHost {
      * (phase 1). `parameter` is the ChimeraParameter index (0..
      * CHIMERA_PARAM_COUNT-1); pitch is not a parameter and never gestures.
      * The UI emits strictly paired begin/end brackets around user-originated
-     * changes only:
+     * value gestures only:
      *
      *   - numeric value drag: begin when the drag is armed (press on a
      *     value), end on release, focus loss or mcui_cancel — even when the
      *     drag never moved the value;
-     *   - grid sliders: begin with the FIRST changed value of an
-     *     engagement, end when the button is released (a no-change release
-     *     never begins one) or on focus loss / mcui_cancel;
+     *   - grid sliders: begin with the mouse-DOWN inside a slider — Apple
+     *     TN2104, and before GuiSlider can change anything, so the DAW
+     *     captures the pre-drag value — end when the button is released, on
+     *     focus loss or mcui_cancel; a press and release without a changed
+     *     value emits an empty begin/end bracket (no value events between,
+     *     so there is nothing for the host to record undo state from);
      *   - XY pad (dormant while body mixing is disabled): gender and age
      *     begin together when the pad captures the pointer and end together
      *     on release / focus loss / mcui_cancel (set_body_mix stays the
@@ -325,8 +330,15 @@ void mcui_reset_frame_time(void);
 
 /* Point raylib's screen/render/framebuffer at the current view: updates
  * CORE screen/render/currentFbo and screenScale, re-runs the viewport and
- * orthographic projection setup, and pins rlgl's framebuffer size. Call
- * with the view's current drawable size, after importing its snapshot. */
+ * orthographic projection setup, and pins rlgl's framebuffer size. It also
+ * re-asserts rlglInit's default GL server state (depth func LEQUAL + test
+ * off, blend SRC_ALPHA/ONE_MINUS_SRC_ALPHA + blending on, cull BACK/CCW +
+ * culling on, GL_TEXTURE_CUBE_MAP_SEAMLESS on GL 3.3, clear depth 1.0):
+ * GL server state is per-context, so each view's NSOpenGLContext — however
+ * closely it shares GL objects with the primary — starts from OpenGL
+ * defaults and needs this before the frame's draws. Call with the view's
+ * current drawable size, after importing its snapshot and making its
+ * context current. */
 void mcui_set_viewport(int width, int height);
 
 /* ------------------------------------------------------ input injection ---

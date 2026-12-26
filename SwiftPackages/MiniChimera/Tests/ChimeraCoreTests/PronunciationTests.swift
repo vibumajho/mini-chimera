@@ -479,4 +479,76 @@ final class PronunciationTests: XCTestCase {
             XCTAssertEqual(label, "\(phoneme.ipa) (\(phoneme.xSampa))")
         }
     }
+
+    // MARK: automation quantization (the canonical conversion)
+
+    /// Every exact integer 0...98 is its own quantized value and
+    /// resolves to its own catalog row: the canonical conversion never
+    /// moves a host's exact integer automation node.
+    func testQuantizationLeavesExactIntegersUnchanged() {
+        for (index, phoneme) in Pronunciation.allCases.enumerated() {
+            let exact = Float(index)
+            XCTAssertEqual(Pronunciation.quantizedAutomationValue(exact), exact,
+                           "row \(index)")
+            XCTAssertEqual(Pronunciation(automationValue: exact), phoneme,
+                           "row \(index) (\(phoneme.ipa))")
+        }
+    }
+
+    /// Halves round away from zero (the range is nonnegative, so half
+    /// rounds up), values strictly below the half keep the lower row,
+    /// and the quantized value is always an integral Float in 0...98.
+    func testQuantizationRoundsHalvesAwayFromZero() {
+        // The /p/ row (28) and its neighborhood: the Logic repro maps a
+        // dragged or sliced automation value that lands anywhere in
+        // [27.5, 28.5) to /p/.
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(27.5), 28)
+        XCTAssertEqual(Pronunciation(automationValue: 27.5), .p)
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(28.5), 29)
+        XCTAssertEqual(Pronunciation(automationValue: 28.5), Pronunciation.allCases[29])
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(27.4), 27)
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(28.4), 28)
+        // Range ends: 0.5 rounds up into the catalog, 97.5 rounds to 98,
+        // and values beyond it clamp before rounding.
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(0.5), 1)
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(97.5), 98)
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(98.5), 98)
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(-0.5), 0)
+        for value: Float in [0.1, 0.5, 27.5, 54.5, 98, 500] {
+            let quantized = Pronunciation.quantizedAutomationValue(value)
+            XCTAssertNotNil(quantized)
+            XCTAssertEqual(quantized!, quantized!.rounded(), "integral result for \(value)")
+            XCTAssertGreaterThanOrEqual(quantized!, 0)
+            XCTAssertLessThanOrEqual(quantized!, 98)
+        }
+    }
+
+    /// The values immediately around an index select that index: the
+    /// Float predecessors and successors of 28 (the /p/ row) all map to
+    /// /p/, as do the greatest finite magnitudes (clamped) — and
+    /// non-finite values are refused, never converted.
+    func testQuantizationNeighborsAndHugeFiniteAndNonFinite() {
+        let p = Float(28)
+        XCTAssertEqual(Pronunciation(automationValue: p.nextDown), .p,
+                       "the Float just below 28 still selects /p/")
+        XCTAssertEqual(Pronunciation(automationValue: p.nextUp), .p,
+                       "the Float just above 28 still selects /p/")
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(p.nextDown), 28)
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(p.nextUp), 28)
+        // Huge finite values clamp into the range before any integer
+        // conversion (no traps).
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(1e30), 98)
+        XCTAssertEqual(Pronunciation(automationValue: 1e30), Pronunciation.allCases[98])
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(-1e30), 0)
+        XCTAssertEqual(Pronunciation(automationValue: -1e30), .aa)
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(.greatestFiniteMagnitude), 98)
+        XCTAssertEqual(Pronunciation.quantizedAutomationValue(-.greatestFiniteMagnitude), 0)
+        // Non-finite values are refused on both forms.
+        XCTAssertNil(Pronunciation.quantizedAutomationValue(.nan))
+        XCTAssertNil(Pronunciation.quantizedAutomationValue(.infinity))
+        XCTAssertNil(Pronunciation.quantizedAutomationValue(-.infinity))
+        XCTAssertNil(Pronunciation(automationValue: .nan))
+        XCTAssertNil(Pronunciation(automationValue: .infinity))
+        XCTAssertNil(Pronunciation(automationValue: -.infinity))
+    }
 }

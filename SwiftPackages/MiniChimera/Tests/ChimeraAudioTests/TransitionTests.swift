@@ -226,6 +226,109 @@ final class TransitionTests: XCTestCase {
         XCTAssertTrue(Signal.allFinite(end))
     }
 
+    // MARK: automation quantization (the Logic /p/ regression)
+
+    /// The Logic reproduction, as a synthetic same-buffer analog: the
+    /// project's pronunciation automation node leads its note-on by
+    /// 9 ticks (~225 samples at 48 kHz) — longer than a 128-frame
+    /// render call, so the pair cannot literally share one — and the
+    /// events here are moved to frames 50/100 to do exactly that. As in
+    /// the repro, a host ramp's slice can carry a fractional value for
+    /// the node's integer. The canonical quantization must map the
+    /// values immediately around 28 (the /p/ row) to /p/ itself at the
+    /// event's offset, so the note in the same block starts /p/ — not
+    /// the previous selection.
+    func testSameBufferFractionalPronunciationBeforeNoteAt128Frames() {
+        let p = Pronunciation.p
+        XCTAssertEqual(p.rawValue, 28)
+        let list = buildEventList([
+            .parameter(time + 50, address: ChimeraAudioAddress.pronunciation,
+                       value: AUValue(p.rawValue).nextDown),
+            .midi(time + 100, status: MIDI.noteOn(channel: 0, note: 60, velocity: 100),
+                  d1: 60, d2: 100),
+        ])
+        defer { freeEventList(list) }
+        let result = Driver.render(engine, frames: 128, timestamp: &time,
+                                   events: list.map { UnsafePointer($0) })
+        XCTAssertEqual(result.status, noErr)
+        XCTAssertEqual(engine.selected, .p,
+                       "the Float immediately below 28 quantizes to /p/ at its offset")
+        XCTAssertEqual(engine.voice.soundingPhoneme, .p,
+                       "the note-on 50 frames later in the same block starts /p/")
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.p.rawValue))
+        XCTAssertEqual(engine.voice.audibleIdentity, VoiceState.identity(channel: 0, note: 60))
+    }
+
+    /// A fractional render-list immediate quantizes at its offset (this
+    /// path always rounded; it now clamps too), and a fractional
+    /// render-list ramp end — the per-buffer slicing of a host
+    /// automation ramp, silently dropped before — quantizes and selects
+    /// at the ramp's end. The pronunciation ramp stays stepped: mid-ramp
+    /// no row applies.
+    func testRenderListFractionalImmediateAndRampEndQuantize() {
+        // Fractional immediate: 27.6 selects /p/ at its offset.
+        let immediateList = buildEventList([
+            .parameter(time + 10, address: ChimeraAudioAddress.pronunciation, value: 27.6),
+        ])
+        defer { freeEventList(immediateList) }
+        var result = Driver.render(engine, frames: 128, timestamp: &time,
+                                   events: immediateList.map { UnsafePointer($0) })
+        XCTAssertEqual(result.status, noErr)
+        XCTAssertEqual(engine.selected, .p)
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.p.rawValue))
+
+        // Move back to a known different row in its own block.
+        let zeroList = buildEventList([
+            .parameter(time, address: ChimeraAudioAddress.pronunciation, value: 0),
+        ])
+        defer { freeEventList(zeroList) }
+        result = Driver.render(engine, frames: 64, timestamp: &time,
+                               events: zeroList.map { UnsafePointer($0) })
+        XCTAssertEqual(result.status, noErr)
+        XCTAssertEqual(engine.selected, .aa)
+
+        // The fractional ramp end (previously a silent drop): the
+        // quantized row waits for the ramp's end — mid-ramp nothing
+        // applies, at the end /p/ selects.
+        let rampList = buildEventList([
+            .ramp(time + 16, address: ChimeraAudioAddress.pronunciation, value: 27.6, ramp: 192),
+        ])
+        defer { freeEventList(rampList) }
+        result = Driver.render(engine, frames: 128, timestamp: &time,
+                               events: rampList.map { UnsafePointer($0) })
+        XCTAssertEqual(result.status, noErr)
+        XCTAssertEqual(engine.selected, .aa,
+                       "the fractional ramp is stepped: mid-ramp no row has applied")
+
+        result = Driver.render(engine, frames: 128, timestamp: &time)
+        XCTAssertEqual(result.status, noErr)
+        XCTAssertEqual(engine.selected, .p,
+                       "the quantized end index selects at the ramp's end")
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.p.rawValue))
+    }
+
+    /// A render-list immediate far outside the catalog clamps to the end
+    /// rows (huge finite values never trap or get ignored).
+    func testRenderListOutOfRangeImmediateClampsToTheEndRows() {
+        let hugeList = buildEventList([
+            .parameter(time, address: ChimeraAudioAddress.pronunciation, value: 1e30),
+        ])
+        defer { freeEventList(hugeList) }
+        var result = Driver.render(engine, frames: 64, timestamp: &time,
+                                   events: hugeList.map { UnsafePointer($0) })
+        XCTAssertEqual(result.status, noErr)
+        XCTAssertEqual(engine.selected, Pronunciation.allCases[98], "1e30 clamps to row 98")
+
+        let tinyList = buildEventList([
+            .parameter(time, address: ChimeraAudioAddress.pronunciation, value: -1e30),
+        ])
+        defer { freeEventList(tinyList) }
+        result = Driver.render(engine, frames: 64, timestamp: &time,
+                               events: tinyList.map { UnsafePointer($0) })
+        XCTAssertEqual(result.status, noErr)
+        XCTAssertEqual(engine.selected, .aa, "-1e30 clamps to row 0")
+    }
+
     // MARK: silent selection arms the next start
 
     func testSilentSelectionArmsTheNextNoteWithoutTransitioning() {

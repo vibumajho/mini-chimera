@@ -328,14 +328,14 @@ final class MiniChimeraComponentTests: XCTestCase {
                                        kAudioUnitScope_Global, 0, 5.0, 0), noErr)
         XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.masterGainAddress).value, 2)
 
-        // The pronunciation address accepts the exact raw index.
+        // The pronunciation address quantizes: exact integers pass
+        // through unchanged.
         XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
                                        kAudioUnitScope_Global, 0, 5, 0), noErr)
         XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 5)
 
         // Rejections: unknown id (including the removed dictionary
-        // address), non-finite, wrong scope/element, a fractional or
-        // negative pronunciation index.
+        // address), non-finite, wrong scope/element.
         XCTAssertEqual(mc_setParameter(box.impl, 0x8002, kAudioUnitScope_Global, 0, 76, 0),
                        kAudioUnitErr_InvalidParameter,
                        "the old dictionary address writes as unknown")
@@ -349,17 +349,41 @@ final class MiniChimeraComponentTests: XCTestCase {
                        kAudioUnitErr_InvalidScope)
         XCTAssertEqual(mc_setParameter(box.impl, 3, kAudioUnitScope_Global, 1, 1.0, 0),
                        kAudioUnitErr_InvalidScope)
+
+        // The pronunciation address quantizes every finite value (clamp
+        // 0...98, round half away from zero): fractional and
+        // out-of-range values take the nearest row, and the exact
+        // quantized index is what GetParameter returns — automation,
+        // the plugin UI and the engine selection can never disagree.
+        // Only a non-finite pronunciation value is refused.
         XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
-                                       kAudioUnitScope_Global, 0, 3.5, 0),
+                                       kAudioUnitScope_Global, 0, 3.5, 0), noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 4)
+        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
+                                       kAudioUnitScope_Global, 0, 3.4, 0), noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 3)
+        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
+                                       kAudioUnitScope_Global, 0, -0.5, 0), noErr,
+                       "a fractional negative value clamps and rounds to row 0")
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 0)
+        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
+                                       kAudioUnitScope_Global, 0, -1, 0), noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 0)
+        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
+                                       kAudioUnitScope_Global, 0, 99, 0), noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 98)
+        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
+                                       kAudioUnitScope_Global, 0, 1e30, 0), noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 98)
+        XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
+                                       kAudioUnitScope_Global, 0, .nan, 0),
                        kAudioUnitErr_InvalidParameterValue)
         XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
-                                       kAudioUnitScope_Global, 0, -0.5, 0),
-                       kAudioUnitErr_InvalidParameterValue,
-                       "a fractional negative value is not an exact index")
+                                       kAudioUnitScope_Global, 0, .infinity, 0),
+                       kAudioUnitErr_InvalidParameterValue)
         XCTAssertEqual(mc_setParameter(box.impl, MiniChimeraParameterCatalog.pronunciationAddress,
-                                       kAudioUnitScope_Global, 0, -1, 0),
-                       kAudioUnitErr_InvalidParameterValue,
-                       "below the parameter's minimum is out of range")
+                                       kAudioUnitScope_Global, 0, -.infinity, 0),
+                       kAudioUnitErr_InvalidParameterValue)
     }
 
     /// The removed pronunciation dictionary address (0x8002) is refused on
@@ -522,24 +546,152 @@ final class MiniChimeraComponentTests: XCTestCase {
         XCTAssertEqual(render(frames: 64, into: RenderBox(frameCapacity: 64)), noErr)
         XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 5)
 
-        // A fractional end index is a value error before the ring.
+        // A fractional end index quantizes to the nearest row (the ramp
+        // is stepped: no intermediate row applies mid-ramp) — never a
+        // value error, never a dropped event.
         events[0].eventValues.ramp.endValue = 3.5
         XCTAssertEqual(events.withUnsafeBytes { raw in
             mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
-        }, kAudioUnitErr_InvalidParameterValue)
+        }, noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 5,
+                       "a ramp mirrors no end value early")
+        XCTAssertEqual(render(frames: 96, into: RenderBox(frameCapacity: 96)), noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 4,
+                       "3.5 quantizes to row 4 at the ramp's end")
 
-        // A negative end value is out of the parameter's range.
+        // Out-of-range finite ends clamp to the end rows; an immediate
+        // negative event clamps to row 0 alike.
         events[0].eventValues.ramp.endValue = -1
         XCTAssertEqual(events.withUnsafeBytes { raw in
             mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
-        }, kAudioUnitErr_InvalidParameterValue)
-        // ... and an immediate negative event is the same value error.
+        }, noErr)
+        XCTAssertEqual(render(frames: 96, into: RenderBox(frameCapacity: 96)), noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 0)
+        events[0].eventValues.ramp.endValue = 500
+        XCTAssertEqual(events.withUnsafeBytes { raw in
+            mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
+        }, noErr)
+        XCTAssertEqual(render(frames: 96, into: RenderBox(frameCapacity: 96)), noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 98)
         events[0].eventType = .parameterEvent_Immediate
         events[0].eventValues.immediate.value = -1
         events[0].eventValues.immediate.bufferOffset = 0
         XCTAssertEqual(events.withUnsafeBytes { raw in
             mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
+        }, noErr)
+        XCTAssertEqual(getParameter(MiniChimeraParameterCatalog.pronunciationAddress).value, 0)
+
+        // A non-finite end value (and a non-finite immediate value) is
+        // still refused.
+        events[0].eventType = .parameterEvent_Ramped
+        events[0].eventValues.ramp.startValue = 0
+        events[0].eventValues.ramp.endValue = .nan
+        events[0].eventValues.ramp.durationInFrames = 16
+        XCTAssertEqual(events.withUnsafeBytes { raw in
+            mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
         }, kAudioUnitErr_InvalidParameterValue)
+        events[0].eventType = .parameterEvent_Immediate
+        events[0].eventValues.immediate.value = .nan
+        XCTAssertEqual(events.withUnsafeBytes { raw in
+            mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
+        }, kAudioUnitErr_InvalidParameterValue)
+    }
+
+    // MARK: pronunciation automation quantization and metadata
+
+    /// The canonical conversion across the AU surfaces: the values
+    /// immediately below and above 28 (the /p/ row) map to /p/, halves
+    /// round away from zero, huge finite values clamp into 0...98
+    /// before any integer conversion, non-finite values refuse — and
+    /// GetParameter always returns the exact quantized integer, so the
+    /// host's automation value, the UI mirror and the selection agree.
+    func testPronunciationAutomationQuantizesAcrossSurfaces() {
+        XCTAssertEqual(initialize(), noErr)
+        let pronunciation = MiniChimeraParameterCatalog.pronunciationAddress
+        let cases: [(value: Float, expected: Float)] = [
+            (Float(28).nextDown, 28), (Float(28).nextUp, 28),
+            (27.5, 28), (28.5, 29), (27.4, 27), (28.4, 28),
+        ]
+        for entry in cases {
+            XCTAssertEqual(mc_setParameter(box.impl, pronunciation, kAudioUnitScope_Global, 0,
+                                           entry.value, 0), noErr, "value \(entry.value)")
+            XCTAssertEqual(getParameter(pronunciation).value, entry.expected,
+                           "value \(entry.value) must quantize to \(entry.expected)")
+        }
+        // Huge finite values clamp before conversion (no traps).
+        XCTAssertEqual(mc_setParameter(box.impl, pronunciation, kAudioUnitScope_Global, 0, 1e30, 0), noErr)
+        XCTAssertEqual(getParameter(pronunciation).value, 98)
+        XCTAssertEqual(mc_setParameter(box.impl, pronunciation, kAudioUnitScope_Global, 0, -1e30, 0), noErr)
+        XCTAssertEqual(getParameter(pronunciation).value, 0)
+        // Non-finite values are still refused.
+        XCTAssertEqual(mc_setParameter(box.impl, pronunciation, kAudioUnitScope_Global, 0, .nan, 0),
+                       kAudioUnitErr_InvalidParameterValue)
+        XCTAssertEqual(mc_setParameter(box.impl, pronunciation, kAudioUnitScope_Global, 0, .infinity, 0),
+                       kAudioUnitErr_InvalidParameterValue)
+        XCTAssertEqual(mc_setParameter(box.impl, pronunciation, kAudioUnitScope_Global, 0, -.infinity, 0),
+                       kAudioUnitErr_InvalidParameterValue)
+        // The ScheduleParameters immediate surface quantizes alike.
+        var events = [AudioUnitParameterEvent()]
+        events[0].scope = kAudioUnitScope_Global
+        events[0].element = 0
+        events[0].parameter = pronunciation
+        events[0].eventType = .parameterEvent_Immediate
+        events[0].eventValues.immediate.value = 27.6
+        events[0].eventValues.immediate.bufferOffset = 0
+        XCTAssertEqual(events.withUnsafeBytes { raw in
+            mc_scheduleParameters(box.impl, raw.bindMemory(to: AudioUnitParameterEvent.self).baseAddress, 1)
+        }, noErr)
+        XCTAssertEqual(getParameter(pronunciation).value, 28)
+    }
+
+    /// The discrete pronunciation menu never advertises CanRamp (hosts
+    /// must not interpolate a selection through rows it does not have),
+    /// while the continuous parameters — an engine parameter and the
+    /// master gain — keep the flag.
+    func testPronunciationParameterInfoDoesNotAdvertiseCanRamp() {
+        XCTAssertEqual(initialize(), noErr)
+        let canRamp = AudioUnitParameterOptions.flag_CanRamp
+        func parameterFlags(_ id: AudioUnitParameterID) -> AudioUnitParameterOptions {
+            let result = getPropertyBuffer(kAudioUnitProperty_ParameterInfo, scope: kAudioUnitScope_Global,
+                                           element: AudioUnitElement(id),
+                                           size: MemoryLayout<AudioUnitParameterInfo>.size)
+            XCTAssertEqual(result.status, noErr)
+            return result.bytes.withUnsafeBytes { $0.load(as: AudioUnitParameterInfo.self).flags }
+        }
+        XCTAssertFalse(parameterFlags(MiniChimeraParameterCatalog.pronunciationAddress).contains(canRamp),
+                       "the indexed pronunciation menu is discrete: no CanRamp")
+        XCTAssertTrue(parameterFlags(3).contains(canRamp),
+                      "a continuous engine parameter keeps CanRamp")
+        XCTAssertTrue(parameterFlags(MiniChimeraParameterCatalog.masterGainAddress).contains(canRamp),
+                      "the continuous master gain keeps CanRamp")
+    }
+
+    /// The Logic lead-time scenario at the component surface: the
+    /// pronunciation automation event (a fractional host value
+    /// quantizing to /p/) and its note-on both land inside one
+    /// 128-frame render call — a synthetic same-buffer analog (the
+    /// repro's 9-tick lead is ~225 samples at 48 kHz, longer than a
+    /// 128-frame call, so the events are moved to frames 50/100 to
+    /// share one); both are accepted and the value the host
+    /// reads is the exact quantized integer. The sounding-phoneme
+    /// ordering itself is pinned at the engine level in
+    /// TransitionTests.
+    func testSameBufferFractionalPronunciationAndNoteAt128Frames() {
+        XCTAssertEqual(initialize(), noErr)
+        let pronunciation = MiniChimeraParameterCatalog.pronunciationAddress
+        // The automation node: 50 frames into the call — a synthetic
+        // same-buffer analog. The repro's 9-tick lead is ~225 samples
+        // at 48 kHz, longer than a 128-frame call, so the pair is
+        // deliberately moved to frames 50/100 to share one call.
+        XCTAssertEqual(mc_setParameter(box.impl, pronunciation, kAudioUnitScope_Global, 0,
+                                       Float(28).nextDown, 50), noErr)
+        // The note-on: 100 frames into the same call.
+        withEventList(packets: [(0, [ump1(status: 0x90, data1: 60, data2: 100)])]) { list in
+            XCTAssertEqual(mc_midiEventList(box.impl, 100, list), noErr)
+        }
+        XCTAssertEqual(render(frames: 128, into: RenderBox(frameCapacity: 128)), noErr)
+        XCTAssertEqual(getParameter(pronunciation).value, 28,
+                       "the quantized integer is what GetParameter shows")
     }
 
     // MARK: render

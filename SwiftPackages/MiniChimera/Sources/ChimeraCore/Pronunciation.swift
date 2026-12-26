@@ -327,6 +327,39 @@ public enum Pronunciation: UInt8, CaseIterable, Sendable {
               let phoneme = Self.catalog.byArpabetValue[Int(arpabetValue)] else { return nil }
         self = phoneme
     }
+
+    // MARK: - automation quantization
+
+    /// The canonical conversion from one continuous AU automation value
+    /// to this indexed catalog. The value is clamped into the raw index
+    /// range `0 ... 98` first and then rounded to the nearest integer
+    /// with ties away from zero (`.toNearestOrAwayFromZero` — not
+    /// `.awayFromZero`, which would push every positive value up to its
+    /// ceiling), so every exact integer passes through
+    /// unchanged, 27.4 selects row 27 while 27.5, 27.6 and a value
+    /// immediately below or above an index select
+    /// that index (28.nextDown and 28.nextUp both select "p", row 28),
+    /// and out-of-range finite values clamp to the end rows (`-1e30` to
+    /// row 0, `1e30` to row 98). The clamp runs before any integer
+    /// conversion, so arbitrarily huge finite values cannot trap.
+    /// Returns the quantized, integral `Float` in `0 ... 98` — the
+    /// value every mirror, `GetParameter` read and stored ramp end must
+    /// carry so a host's automation value, the UI and the sounding
+    /// phoneme always agree — or nil for a non-finite input.
+    public static func quantizedAutomationValue(_ value: Float) -> Float? {
+        guard value.isFinite else { return nil }
+        let clamped = min(max(value, 0), Float(Self.allCases.count - 1))
+        return clamped.rounded(.toNearestOrAwayFromZero)
+    }
+
+    /// The canonical automation conversion (see
+    /// `quantizedAutomationValue(_:)`) resolved to a catalog row: nil
+    /// only for a non-finite value; every finite value resolves.
+    public init?(automationValue: Float) {
+        guard let quantized = Self.quantizedAutomationValue(automationValue),
+              let phoneme = Pronunciation(rawValue: UInt8(quantized)) else { return nil }
+        self = phoneme
+    }
 }
 
 /// A pronunciation dictionary of the NRPN exchange: the ID CC6 carries

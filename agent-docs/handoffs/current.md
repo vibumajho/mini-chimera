@@ -1,102 +1,105 @@
-# Handoff: fixed-Male engine and disabled body-mix UI
+# Handoff: AU input, undo, automation, and multi-view fixes
 
-Written 2026-12-25, at the principal's explicit request, immediately before the requested commit.
-This handoff records the completed removal of the pseudo anatomical structures and the shared
-standalone/AU presentation of the disabled body-mix controls.
+Written 2026-12-26, at the principal's explicit request, immediately before the requested commit.
+This handoff records fixes for AU text editing, disabled-control cursors, slider undo granularity,
+pronunciation automation mapping, and simultaneous AU editor rendering.
 
 ## Repository state
 
-- HEAD while writing: `2a2d45be0b08ccdb41417097a2ae8fe81f56be9e`.
+- HEAD while writing: `206e0b33fc3444a4ddf3512cbfd286b32bb262be`.
 - All implementation, test, and documentation changes described below are **uncommitted** at the
-  time of writing. The principal explicitly requested this handoff and a following local commit.
+  time of writing. The principal explicitly requested this handoff, any necessary TODO update, and
+  a following local commit.
 - Previous snapshot:
-  [`archive/2026-12-25-213648Z-before-fixed-male-handoff.md`](archive/2026-12-25-213648Z-before-fixed-male-handoff.md).
-- Canonical references: [`../todo.md`](../todo.md), [`../desktop-poc.md`](../desktop-poc.md),
-  [`../audio-unit.md`](../audio-unit.md), [`../midi-output.md`](../midi-output.md),
-  [`../phoneme-sequencing.md`](../phoneme-sequencing.md), and
-  [`../../engine/NOTICE.md`](../../engine/NOTICE.md).
+  [`archive/2026-12-26-115756Z-before-au-input-automation-handoff.md`](archive/2026-12-26-115756Z-before-au-input-automation-handoff.md).
+- Canonical references: [`../audio-unit.md`](../audio-unit.md), [`../todo.md`](../todo.md),
+  [`../desktop-poc.md`](../desktop-poc.md), and
+  [`../../SwiftPackages/MiniChimera/Sources/ChimeraUI/include/ChimeraUI.h`](../../SwiftPackages/MiniChimera/Sources/ChimeraUI/include/ChimeraUI.h).
 
 ## Implemented state
 
-### Fixed-Male engine and compatibility API
+### AU text input and native cursor handling
 
-- The pseudo female/child anatomical definitions, their calibrated phoneme/vowel tables, and
-  three-body blending behavior were removed. The engine uses only the imported adult-male anatomy,
-  calibrated tables, full-physics topology, and 112 Hz default speaking pitch.
-- `voice_bodies.h` and `ch_phon_data.h` carry explicit port-modification provenance: their retained
-  male data is unchanged, and they are no longer represented as fresh generator output.
-- Public body/gender/age symbols, enum values, function signatures, parameter addresses, and
-  `0...1` parameter metadata remain for host compatibility and future genuine structures.
-- `chimera_get_body` reports Male; gender/age getters return zero. Male and Blended body selection
-  succeed as no-ops, Female/Child selection is rejected, and finite gender/age/body-mix writes are
-  accepted without changing state. NULL handles, bad enums, and non-finite values retain their
-  previous rejection behavior.
-- Unused blend storage and active morph paths were removed. `ch_phoneme_retarget` remains as
-  dormant reusable support for future table changes.
+- `MiniChimeraView` no longer injects AppKit control/function characters into raygui's text queue.
+  Backspace therefore arrives only as raylib `KEY_BACKSPACE`, rather than as both that key and a DEL
+  character that raygui inserted before deleting it again. Printable layout-dependent text remains
+  unchanged.
+- Each view stores its latest raylib cursor request. `.cursorUpdate` and `cursorUpdate(with:)`
+  reassert the native cursor when AppKit or the host resets it, while coordinate-based containment
+  and the existing process-wide weak owner prevent stale views from fighting over the cursor.
 
-### AU normalization and saved state
+### Conventional one-step undo gestures
 
-- The central ChimeraAudio producer clamp normalizes every finite gender/age value to zero for
-  immediate writes, atomic body-mix commands, scheduled events, ramps, and optimistic mirrors.
-- The AU parameter catalog applies the same normalization to saved-state values. Pre-allocation
-  patch restoration also prevents stale finite body values from reaching a fresh engine.
-- Existing AU parameter addresses, commands, and body-mix plumbing remain intact. Inert writes do
-  not disturb active phonemes, pitch, preview state, note identity, or rendered audio.
+- Grid-slider gestures begin on mouse-down, before `GuiSlider` or any parameter write, and end on
+  release, focus loss, or cancellation. This follows Apple's AU gesture guidance and lets the host
+  capture the value that preceded the drag.
+- Repeated slider changes retain one open bracket. The previous implementation ended and restarted
+  the gesture on every changed frame, which allowed Logic to expose intermediate drag values as
+  separate undo states. Empty press/release brackets contain no value events.
+- Value dragging, wheel steps, text commits, dormant X–Y pad behavior, and host synchronization keep
+  their existing paths. A headless regression executable drives the real gesture state machine and
+  proves ordered press/value/release streams, empty brackets, cancellation, and re-bracketing.
 
-### Disabled shared UI and visible disability
+### Pronunciation automation and mirror synchronization
 
-- `gui/src/ui.zig` keeps the body-mix implementation behind `body_mix_enabled = false`. The X–Y
-  pad and both gender/age readouts reject pad dragging, wheel changes, value dragging, double-click
-  editing, and text commits. The marker and local mirrors are pinned at Male/Adult.
-- The whole body-control group is visibly muted: pad background and border, axis labels, marker,
-  gender/age labels, and numeric values. Active-mode colors and all dormant interaction code remain
-  available for future re-enablement.
-- Hovering the disabled pad or readouts requests `MOUSE_CURSOR_NOT_ALLOWED`; popups and captured
-  background input suppress that request. Cursor requests are deduplicated per view.
-- The AU backend exposes the requested raylib cursor to `MiniChimeraView`, which maps it to native
-  `NSCursor.operationNotAllowed` or `.arrow`. A process-wide weak owner prevents stale views from
-  overriding a newer view's cursor, including the enter/exit race between two visible views.
-  Exit, hiding, and teardown restore the arrow only for the current owner.
+- Inspection of the principal-supplied Logic project found native pronunciation automation on
+  parameter-list index 29; `/p/` is catalog row 28. The principal reproduced the mismatch in Read
+  mode with a 128-frame buffer, including repeated `/p/` nodes.
+- AU automation previously used incompatible fractional-value policies: some paths rejected
+  fractional indices, one render-list ramp path silently dropped them, and another rounded them.
+  `Pronunciation.quantizedAutomationValue` is now the single conversion: finite values clamp to
+  `0...98` before integer conversion and round with `.toNearestOrAwayFromZero`; non-finite values
+  remain invalid. Exact integer nodes and strict saved-state validation are unchanged.
+- Immediate `SetParameter`, scheduled immediate/ramped events, and direct render-list events all
+  use the canonical conversion. Mirrors and `GetParameter` expose the accepted integer. A refused
+  pronunciation queue push no longer moves the optimistic mirror.
+- The indexed pronunciation parameter no longer advertises `CanRamp`; continuous engine parameters
+  and master gain retain it. Existing pronunciation ramps remain stepped: no intermediate catalog
+  row applies or mirrors, and the quantized target selects at the ramp end, as the principal chose.
 
-### TODO and documentation
+### Multiple simultaneous AU editors
 
-- `agent-docs/todo.md` separates **FIXME** from **TODO** and labels entries **Principal** or
-  **Agent**. It covers the confirmed AU replay bug, genuine future anatomical structures, eventual
-  body-mix re-enablement, sequencing research, UI interaction coverage, and installed-component
-  `auval` validation.
-- The TODO explicitly recognizes that the principal has already exercised the component through
-  Logic Pro. It does not misstate interactive host validation as outstanding; only the separate
-  installed-component `auval` check remains unperformed.
-- Canonical engine, desktop, AU, MIDI-output, sequencing, UI-header, and attribution documentation
-  was updated. Human-maintained documentation was not touched.
+- The old renderer repeatedly cleared and retargeted one `NSOpenGLContext` between views, which
+  caused flashing and reset each alternating view's frame delta to zero.
+- A persistent primary context now owns the one-time raylib initialization and shared GL object
+  group. Every view has its own permanently attached context created with the same pixel format and
+  `share: primary`. Frames no longer clear or reassign another view's drawable, and first-view
+  teardown leaves later views and the primary alive.
+- `mcui_set_viewport` reapplies rlgl's non-shared depth, blend, cull, seamless-cubemap, and clear-
+  depth state to the current context. Per-view frame clocks continue when another view renders.
+- The physical-display smoke test proves distinct attached contexts, continued head rebuilds on
+  both views, first-view teardown without disturbing the second, and clean hidden-view shutdown.
 
 ## Verification snapshot
 
-- `just build`: passed after the final UI/cursor changes.
-- `just test`: **16/16 scenarios, 3756/3756 checks**, 4.74 s wall time. Every scenario remained
+- `just build` and `zig build plugin-ui`: passed.
+- `just test`: **16/16 scenarios, 3756/3756 checks**, 4.74 s wall time; every scenario remained
   below the 20 s ceiling.
-- `just au`: passed after the final UI/cursor changes, including **41/41 packager self-checks** and
-  ad-hoc signature verification. Only the existing OpenGL/SwiftPM deprecation warnings appeared.
-- `just test-swift`: **259/259 tests passed**; the final post-cursor run took 4.24 s.
 - `just test-virtual-midi`: **22/22 scenarios, 535/535 checks**, plus **100/100 real-engine
-  integration checks**; 0.03 s runner wall time.
-- `just test-bridge`: **7/7 scenarios, 248/248 checks**, 0.01 s runner wall time.
-- `just test-component-host`: **94/94 checks passed**; the final post-cursor host scenario took
-  0.34 s.
-- `just au-verify`: bundle structure and ad-hoc signature passed after the final build.
-- Documentation-link checks and `git diff --check` passed. The new handoff and archive received an
-  additional explicit relative-link check.
+  integration checks**; combined recipe 2.60 s including build.
+- `just test-bridge`: **7/7 scenarios, 248/248 checks**, 0.03 s runner wall time.
+- `zig build test-ui-gesture`: **16/16 checks**; the test binary takes about 0.006 s.
+- `just test-swift`: **275/275 tests passed**, including fractional pronunciation conversion,
+  stepped ramps, queue-refusal mirrors, same-block pronunciation/note ordering, text input, and the
+  visible two-window scenario. Final parallel run: 2.87 s.
+- `just au`: production component build and ad-hoc signing passed, including **41/41 packager
+  self-checks**. Only the existing OpenGL/SwiftPM deprecation warnings appeared.
+- `just test-component-host`: **94/94 checks**, 0.31 s host scenario. No installation was needed.
+- `just au-verify`: component structure and ad-hoc signature passed.
+- `git diff --check`: passed. Documentation links, including explicit new handoff/archive relative
+  links, were checked before commit.
 
 ## Outstanding work and boundaries
 
-- The confirmed AU first-selection replay bug is unchanged: replaying
-  `A → A → B → B → C → C` from initial pronunciation `D` still needs diagnosis and a fix. Its
-  reproduction and principal/agent ownership are recorded in [`../todo.md`](../todo.md).
-- Real alternative anatomical structures are future work. The retained enum values and dormant UI
-  code are compatibility scaffolding, not claims that female, child, or blended voices still exist.
-- No installed-component `auval`, component installation, or system registration was performed.
-  The final visual/cursor behavior was build- and host-tested but not manually inspected in a new
-  interactive UI run.
+- The separate AU first-selection replay FIXME, future genuine anatomical structures, sequencing
+  research, disabled X–Y interaction coverage, and installed-component `auval` remain in
+  [`../todo.md`](../todo.md). The pronunciation automation work here does not claim to fix that
+  older first-A reproduction.
+- No component installation, system registration, installed-component `auval`, or interactive Logic
+  playback was performed. The principal will manually install/rescan the new component and replay
+  the supplied project to confirm the host-specific fixes.
+- The undo regression drives the gesture state machine through the same call sequence but does not
+  execute `drawControls` itself; visible AU undo and cursor behavior still require host inspection.
 - No `x-smart` agent was used, per the principal's session-specific instruction. Implementation and
-  validation used GLM 5.3 Flash and DeepSeek 4.1 Flash subagents; this handoff was written directly
-  by the main agent.
+  validation used GLM 5.3 Flash and DeepSeek 4.1 Flash subagents; this handoff and its archive were
+  written directly by the main agent.

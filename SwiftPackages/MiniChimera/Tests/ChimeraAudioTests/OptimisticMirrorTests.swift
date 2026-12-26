@@ -155,14 +155,10 @@ final class OptimisticMirrorTests: XCTestCase {
         XCTAssertFalse(engine.enqueueBodyMix(gender: .nan, age: 0.5))
         XCTAssertFalse(engine.enqueueBodyMix(gender: 0.5, age: .infinity))
 
-        // The pronunciation address accepts the exact raw catalog index
-        // only (0...98; the out-of-range and fractional values below).
-        XCTAssertFalse(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
-                                                   value: 99, offsetSampleFrame: 0))
-        XCTAssertFalse(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
-                                                   value: -1, offsetSampleFrame: 0))
-        XCTAssertFalse(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
-                                                   value: 3.5, offsetSampleFrame: 0))
+        // The pronunciation address still refuses a non-finite value;
+        // every finite value quantizes (clamp 0...98, round half away
+        // from zero) and is accepted — see the quantization assertions
+        // further below.
         XCTAssertFalse(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
                                                    value: .nan, offsetSampleFrame: 0))
 
@@ -179,6 +175,26 @@ final class OptimisticMirrorTests: XCTestCase {
         XCTAssertEqual(after.phonemeIndex, selectionBefore.phonemeIndex)
         XCTAssertEqual(after.generation, selectionBefore.generation)
 
+        // The pronunciation automation quantization: out-of-range and
+        // fractional finite values take their nearest row (exact
+        // integers pass through), and the quantized index is what the
+        // mirror shows — automation, GetParameter and the selection can
+        // never disagree.
+        XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
+                                                   value: 99, offsetSampleFrame: 0))
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, 98, "above the range clamps to row 98")
+        XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
+                                                   value: -1, offsetSampleFrame: 0))
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, 0, "below the range clamps to row 0")
+        XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
+                                                   value: 3.5, offsetSampleFrame: 0))
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, 4, "a fractional value rounds half away from zero")
+        XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
+                                                   value: AUValue(Pronunciation.p.rawValue).nextDown,
+                                                   offsetSampleFrame: 0))
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, UInt32(Pronunciation.p.rawValue),
+                       "the Float immediately below 28 still selects /p/ (row 28)")
+
         // Out-of-range finite values are accepted but clamped to the
         // static ranges, and the clamp is what the mirror shows — except
         // the body mix, which normalizes every finite value to 0.
@@ -193,6 +209,33 @@ final class OptimisticMirrorTests: XCTestCase {
         XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.masterGain,
                                                    value: -5, offsetSampleFrame: 0))
         XCTAssertEqual(engine.mirroredSlot(ChimeraAudioMirrorSlot.gain), 0)
+    }
+
+    /// The pronunciation mirror moves only after the queue accepted the
+    /// event: once the schedule ring is full, further pronunciation
+    /// schedules refuse without changing what GetParameter and the UI
+    /// read — never a phantom selection for an event that was dropped.
+    func testFullRingRefusalDoesNotMirrorThePronunciationSelection() {
+        let engine = ChimeraRenderEngine()
+        // A far-future offset never comes due, so the fill events stay
+        // queued and the ring stays full without any render.
+        let farOffset = AUAudioFrameCount(1_000_000)
+        for _ in 0..<ChimeraRenderEngine.scheduleCapacity {
+            XCTAssertTrue(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
+                                                       value: 10, offsetSampleFrame: farOffset),
+                          "the fill must consume the whole ring")
+        }
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, 10)
+        let generationBefore = engine.mirroredSelection().generation
+
+        // The ring is full: a different pronunciation refuses, and the
+        // mirror keeps the queued selection exactly.
+        XCTAssertFalse(engine.scheduleParameterEvent(address: ChimeraAudioAddress.pronunciation,
+                                                    value: 20, offsetSampleFrame: farOffset))
+        XCTAssertEqual(engine.mirroredSelection().phonemeIndex, 10,
+                       "a refused schedule must not move the mirror")
+        XCTAssertEqual(engine.mirroredSelection().generation, generationBefore,
+                       "a refused schedule must not bump the generation")
     }
 
     /// Fixed male: every producer path normalizes finite GENDER/AGE

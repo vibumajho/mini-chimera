@@ -8,9 +8,9 @@ implementation.
 
 - **Principal — AU replay loses the first A of a repeated selection sequence.** With the
   recording `A → A → B → B → C → C`, replay from initial pronunciation `D` produces
-  `D → A → B → B → C → C` instead of starting with A. The cause is not diagnosed. The
-  reproduction and the distinction from the standalone's fixed replay bug are recorded in
-  [`handoffs/current.md`](handoffs/current.md#outstanding-bug-confirmed-by-the-principal).
+  `D → A → B → B → C → C` instead of starting with A. The cause is not diagnosed. This AU
+  reproduction is distinct from the standalone's fixed replay bug and from the fractional
+  pronunciation-automation mapping fixed in the AU input/automation handoff.
 
 ## TODO
 

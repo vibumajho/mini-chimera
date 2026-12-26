@@ -299,7 +299,10 @@ extension ChimeraRenderEngine {
     }
 
     /// Host parameter routing: addresses `0...28` are engine parameters,
-    /// the pronunciation address selects a phoneme (raw index), the gain
+    /// the pronunciation address selects a phoneme (the canonical
+    /// automation quantization of the value — clamp `0...98`, round half
+    /// away from zero; nil only for the non-finite values the caller
+    /// already refuses), the gain
     /// address the master gain. With `mirror` (host-sourced events,
     /// which never passed through a producer) the accepted value is
     /// mirrored at render; optimistic ring events arrive pre-mirrored
@@ -309,9 +312,8 @@ extension ChimeraRenderEngine {
         if address < ChimeraAudioAddress.parameterCount {
             setEngineParameter(Int(address), value: value, mirror: mirror)
         } else if address == ChimeraAudioAddress.pronunciation {
-            let index = Int(value.rounded(.toNearestOrAwayFromZero))
-            guard index >= 0, index < ChimeraAudioAddress.pronunciationCount else { return }
-            selectPhoneme(Pronunciation(rawValue: UInt8(index))!,
+            guard let phoneme = Pronunciation(automationValue: value) else { return }
+            selectPhoneme(phoneme,
                           emit: false, channel: 0,
                           midiEmitter: nil, blockTimestamp: 0, mirror: mirror)
         } else if address == ChimeraAudioAddress.masterGain {
@@ -1019,10 +1021,19 @@ extension ChimeraRenderEngine {
     /// already active on it). Engine parameters walk the
     /// `rampStepFrames` grid from the start; the master gain interpolates
     /// per output sample (no grid); a pronunciation ramp applies nothing
-    /// at its start — its end index selects at the ramp's end. Both ends
+    /// at its start and is deliberately stepped — it is due only at its
+    /// end, no intermediate catalog row ever applies or mirrors during
+    /// the segment (a selection has no in-between rows), and its end
+    /// index selects exactly at the ramp's end. Engine-parameter and
+    /// master-gain ends
     /// clamp into the parameter's static range, so the whole ramp stays
     /// inside it — and the GENDER/AGE ends normalize to 0 (fixed male),
-    /// so a body ramp is a constant-0 line.
+    /// so a body ramp is a constant-0 line. The pronunciation end runs
+    /// the canonical automation quantization (clamp `0...98`, round half
+    /// away from zero) before the record stores it: a host ramp may
+    /// carry a fractional target (an automation lane sliced per buffer),
+    /// and the quantized index is what waits for the ramp's end — never
+    /// a silently dropped event. A non-finite end never registers.
     private func registerRamp(address: AUParameterAddress, explicitStart: AUValue, endValue: AUValue,
                               fromCurrent: Bool, duration: Int, at position: Int) {
         guard duration > 0, endValue.isFinite else { return }
@@ -1055,11 +1066,9 @@ extension ChimeraRenderEngine {
             masterGain = start
             mirrorStore(ChimeraAudioMirrorSlot.gain, start)
         } else { // pronunciation: nothing applies at the ramp's start
-            guard endValue >= 0, endValue <= AUValue(ChimeraAudioAddress.pronunciationCount - 1),
-                  endValue.rounded(.towardZero) == endValue,
-                  Pronunciation(rawValue: UInt8(endValue)) != nil else { return }
-            end = endValue
-            start = fromCurrent ? Float(selected.rawValue) : (explicitStart.isFinite ? explicitStart : endValue)
+            guard let phoneme = Pronunciation(automationValue: endValue) else { return }
+            end = Float(phoneme.rawValue)
+            start = fromCurrent ? Float(selected.rawValue) : (explicitStart.isFinite ? explicitStart : end)
         }
         let endPosition = position + duration
         let nextPosition = address < ChimeraAudioAddress.parameterCount

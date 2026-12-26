@@ -330,6 +330,41 @@ pub fn build(b: *std.Build) void {
     const vm_engine_test_step = b.step("test-vm-engine", "Build and run the VirtualMidi+engine integration test (echo-suppression and preview-snapshot proofs)");
     const vm_engine_run = b.addRunArtifact(vm_engine_test);
     vm_engine_test_step.dependOn(&vm_engine_run.step);
+
+    // UI gesture-bracket regression test (the undo-granularity contract:
+    // ONE grid-slider engagement is ONE parameter_gesture bracket — the
+    // first changed value begins it, every further changed value flows
+    // inside it, release/cancel ends it exactly once). Drives the REAL
+    // App's gesture state machine over a recording MCUIHost stand-in
+    // (gui/src/ui_gesture_test.zig), calling the gesture functions
+    // exactly where drawControls and the release/cancel paths call them.
+    // Headless (no window, no GL, no input): raylib is linked only so
+    // ui.create's one-time raygui style setup resolves — no draw or input
+    // function runs. Runs directly (one deterministic flow — no scenario
+    // fan-out needed).
+    const ui_gesture_test_mod = b.createModule(.{
+        .root_source_file = b.path("gui/src/ui_gesture_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    ui_gesture_test_mod.addImport("c", c_bindings);
+    ui_gesture_test_mod.addCSourceFile(.{ .file = b.path("gui/src/raygui_impl.c") });
+    ui_gesture_test_mod.addIncludePath(b.path("vendor/raylib/src"));
+    ui_gesture_test_mod.addIncludePath(b.path("vendor/raygui/src"));
+    ui_gesture_test_mod.addIncludePath(b.path("engine/include"));
+    ui_gesture_test_mod.addIncludePath(b.path("SwiftPackages/MiniChimera/Sources/ChimeraUI/include"));
+    ui_gesture_test_mod.linkLibrary(raylib);
+    ui_gesture_test_mod.linkLibrary(engine);
+    linkMath(ui_gesture_test_mod, target);
+    const ui_gesture_test = b.addExecutable(.{
+        .name = "ui_gesture_test",
+        .root_module = ui_gesture_test_mod,
+    });
+
+    const ui_gesture_test_step = b.step("test-ui-gesture", "Build and run the UI gesture-bracket regression test (one slider engagement = one parameter_gesture bracket)");
+    const ui_gesture_run = b.addRunArtifact(ui_gesture_test);
+    ui_gesture_test_step.dependOn(&ui_gesture_run.step);
 }
 
 fn buildRaylib(

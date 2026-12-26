@@ -678,7 +678,8 @@ pub const App = struct {
 
     /// MCUIHost.parameter_gesture bookkeeping. gesture_param is the ONE
     /// continuous single-parameter gesture (an armed value drag, or the
-    /// grid slider engaged since its first change); xy_gesture mirrors
+    /// grid slider's press — TN2104 mouse-down — through release);
+    /// xy_gesture mirrors
     /// xy_dragging (gender and age begin together on pad capture). Wheel
     /// steps and accepted inline text commits carry a synchronous one-shot
     /// begin+end pair instead and never touch this state. Pitch is not
@@ -1091,18 +1092,29 @@ pub const App = struct {
         self.host.parameter_gesture(self.host.context, paramIdx(pi), 1);
     }
 
-    /// Begin the continuous single-parameter gesture (an armed value drag or
-    /// the grid slider's engagement): ends any leftover tracking first —
-    /// unreachable under the single-capture model, kept so a gesture can
-    /// never leak across another capture beginning — then emits begin.
-    fn continuousGestureBegin(self: *App, pi: usize) void {
+    /// Begin the continuous single-parameter gesture (an armed value drag
+    /// or the grid slider's mouse-down): a bracket already open for
+    /// THIS parameter stays open — one engagement is ONE gesture, so every
+    /// further changed slider frame flows inside it without re-beginning
+    /// (the host sees one begin/end pair per engagement, never the old
+    /// per-frame end+begin flapping) — while any other leftover tracking
+    /// ends first — unreachable under the single-capture model, kept so a
+    /// gesture can never leak across another capture beginning — then
+    /// begin emits. pub for gui/src/ui_gesture_test.zig, which drives
+    /// the exact drawControls call sequence headlessly.
+    pub fn continuousGestureBegin(self: *App, pi: usize) void {
+        if (self.gesture_param) |gp| {
+            if (gp == pi) return;
+        }
         self.endContinuousGesture();
         self.gesture_param = pi;
         self.gestureBegin(pi);
     }
-
-    /// End the continuous single-parameter gesture, if one is active.
-    fn endContinuousGesture(self: *App) void {
+    /// End the continuous single-parameter gesture, if one is active (a
+    /// second end on a closed bracket is a no-op). pub for
+    /// gui/src/ui_gesture_test.zig, which drives the release path
+    /// (drawControls ends the slider's bracket when the button is up).
+    pub fn endContinuousGesture(self: *App) void {
         if (self.gesture_param) |pi| {
             self.gesture_param = null;
             self.gestureEnd(pi);
@@ -1752,9 +1764,18 @@ fn drawControls(app: *App, ui: *const Ui) void {
         var origin_in_slider = false;
         if (!owned) {
             const cat: usize = @intCast(app.category);
-            for (category_params[cat], 0..) |_, k| {
+            for (category_params[cat], 0..) |pi, k| {
                 if (c.CheckCollisionPointRec(mouse_pos, ui.sliders[k])) {
                     origin_in_slider = true;
+                    // Apple TN2104: a parameter gesture begins with the
+                    // user's mouse-DOWN. This block is the first thing the
+                    // frame does with a fresh press — before GuiSlider and
+                    // before any set_parameter — so the host captures the
+                    // pre-drag value INSIDE the bracket. The same-parameter
+                    // idempotence in continuousGestureBegin then keeps every
+                    // later changed frame of the engagement inside this one
+                    // bracket (release, focus loss or mcui_cancel ends it).
+                    app.continuousGestureBegin(pi);
                     break;
                 }
             }
@@ -2279,11 +2300,15 @@ fn drawControls(app: *App, ui: *const Ui) void {
 
             _ = c.GuiSlider(rect, null, null, &app.params[pi], min, max);
             if (app.params[pi] != prev) {
-                // The first change of an engagement begins the gesture;
-                // every further value flows through set_parameter inside
-                // that bracket. Host-sync updates never pass through here
-                // (the sync writes the mirrors directly), so this begins
-                // for user slider input only.
+                // The engagement's bracket opened at the mouse-down (the
+                // press-origin block at the top of this function); the
+                // same-parameter guard in continuousGestureBegin keeps every
+                // changed value inside that ONE bracket — no per-frame
+                // end+begin flapping — and would only re-open a bracket
+                // here if a cancel ended it mid-drag, so a value is never
+                // forwarded unbracketed. Host-sync updates never pass
+                // through here (the sync writes the mirrors directly), so
+                // this path is user slider input only.
                 app.continuousGestureBegin(pi);
                 app.host.set_parameter(app.host.context, paramIdx(pi), app.params[pi]);
             }
@@ -2301,9 +2326,11 @@ fn drawControls(app: *App, ui: *const Ui) void {
     }
 
     // A slider gesture ends with the button (release anywhere, even without
-    // a further change; a no-change release never began one). Value drags
-    // already ended their gesture with their capture above, so any gesture
-    // still tracked here belongs to the grid.
+    // a further change: the press began the bracket, so a no-change
+    // press/release emits an EMPTY begin/end pair — no value events between
+    // for the host to record undo state from). Value drags already ended
+    // their gesture with their capture above, so any gesture still tracked
+    // here belongs to the grid.
     if (app.gesture_param != null and !c.IsMouseButtonDown(c.MOUSE_BUTTON_LEFT)) {
         app.endContinuousGesture();
     }
