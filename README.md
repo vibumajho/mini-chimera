@@ -4,26 +4,62 @@
 >
 > This document is maintained by humans.
 
-This is a repo for experimenting with the idea of using standard MIDI to
-communicate with speech synthesizers.
+This is a repository for experimenting with the idea of using standard MIDI to
+communicate with speech synthesizers. [^1]
+
+This repository also includes code for an Audio Unit plugin that wraps the
+speech synthesizer.
+
+No binaries are distributed with this repository. If you are interested in using
+the results of this experimentation, please build them yourself.
+
+[^1]: https://x.com/umajxo/status/2134963839980708191
+
+## Experimentation Conclusions
+
+MIDI indeed is not a good fit for speech synthesizers. Apart from those most
+primitive ones, speech synthesis usually requires context beyond the current
+note that is being played (e.g., surrounding phonemes), while with MIDI, when
+you receive a note-on message, you typically have no information surrounding it.
+
+Phoneme alignment is also awkward in this scheme. Sometimes, the start of a
+phoneme needs to be placed before the note it belongs to, to make the sound more
+natural.
+
+Verdict: Not unfun, but not particularly practical either.
 
 ## Decisions
 
 ### How to exchange pronunciations
 
-I have considered 3 approaches and settled on NRPN:
+I have considered multiple approaches and settled on NRPN:
 
 - ~~SysEx~~
-  - cons: I would be required to buy a $240 Manufacturer ID just for this hobby
-    project. (IIUC, `0x7D` doesn't allow me to publish this project, even if it
-    is purely a hobby project.) Besides, even if I were able to pay for it,
-    apparently[^1] I would have to register a company first…?
-  - cons: Some DAWs just don't support them.
+  - This would be my preferred approach if I had a Manufacturer ID, as it would
+    let me standardize how speech synthesizers are communicated with.
+  - contra: I would be required to buy a $240 Manufacturer ID just for this
+    hobby project. (IIUC, `0x7D` doesn't allow me to publish this project, even
+    if it is purely a hobby project.) Besides, even if I were able to pay for
+    it, apparently[^2] I would have to register a company first…?
+  - contra: Most DAWs simply don't support them at all.
+  - contra: If playback isn't started when a SysEx message is sent, the device
+    may miss the information for the current note.
 - ~~Meta Events~~
-  - cons: Devices just don't receive them.
+  - contra: Devices just don't receive them.
 - NRPN
+  - contra: Many DAWs don't support NRPN natively.
+  - contra: Complicated if you also need the Data Entry (CC 6/38) controllers
+    for other purposes.
+  - contra: If playback isn't started when a NRPN message is sent, the device
+    may miss the information for the current note.
+- Regular MIDI CCs
+  - I now actually consider this the second-best approach among those I have
+    considered (behind only SysEx, which could be standardized). It is NRPN but
+    better: no Data Entry sharing conflicts and no playback timing issues.
+    However, since I have nearly concluded this experimentation and currently
+    lack the will to expand it further, I am sticking with NRPN for now.
 
-[^1]: The “Company” field is mandatory on the “MIDI SysEx ID Application Form”
+[^2]: The “Company” field is mandatory on the “MIDI SysEx ID Application Form”
     at https://midi.org/sysex-only-app.
 
 #### Pronunciation Exchange Format
