@@ -8,7 +8,11 @@ This is a repository for experimenting with the idea of using standard MIDI to
 communicate with speech synthesizers. [^1]
 
 This repository also includes code for an Audio Unit plugin that wraps the
-speech synthesizer.
+speech synthesizer. It does deviate somewhat from the experimentation, as it
+primarily relies on AU parameters rather than standard MIDI. Nevertheless, it
+can still handle MIDI events the way the experimentation expects. A
+demonstration for this plugin can be found here:
+https://twitter.com/umajxo/status/2138613432681123934
 
 No warranties of any kind are provided for this project. You are free to open
 issues and submit pull requests, but please don't expect the maintainer(s) to
@@ -22,7 +26,7 @@ to communicate with speech synthesizers”, while on the other hand, “creating
 high-quality speech synthesizer” is not a goal, nor is “building a good
 interface for the synthesis engine we happen to use”.
 
-[^1]: https://x.com/umajxo/status/2134963839980708191
+[^1]: https://twitter.com/umajxo/status/2134963839980708191
 
 ## Experimentation Conclusions
 
