@@ -10,18 +10,17 @@ communicate with speech synthesizers. [^1]
 This repository also includes code for an Audio Unit plugin that wraps the
 speech synthesizer.
 
-No binaries are distributed with this repository. If you are interested in using
-the results of this experimentation, please build them yourself.
-
 No warranties of any kind are provided for this project. You are free to open
 issues and submit pull requests, but please don't expect the maintainer(s) to
 respond in a timely manner. Please follow [§Contributing](#contributing) if you
 wish to contribute.
 
-Please understand that this project exists only to experiment with using
-standard MIDI to communicate with speech synthesizers. Creating a high-quality
-speech synthesizer is not a goal, nor is building a good interface for the
-synthesis engine we happen to use.
+No binaries are distributed with this repository. If you are interested in using
+the results of this experimentation, please build them yourself. Please
+understand that this project exists only to “experiment with using standard MIDI
+to communicate with speech synthesizers”, while on the other hand, “creating a
+high-quality speech synthesizer” is not a goal, nor is “building a good
+interface for the synthesis engine we happen to use”.
 
 [^1]: https://x.com/umajxo/status/2134963839980708191
 
